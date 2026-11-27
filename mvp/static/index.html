@@ -1438,7 +1438,7 @@ const state = {
   meta: null, runId: null, run: null, tasks: [], es: null, logCount: 0,
   authenticated: false, session: null, sessions: [], poll: null,
   backgroundStarted: false,
-  streamLive: false,
+  runVersion: 0,
   batchId: null, batchRunning: false,
   activeRuns: 0,
   runs: [], runMeta: new Map(), messages: [],
@@ -1962,8 +1962,9 @@ function handleChatEvent(event) {
       appendLog("run", "ROUND", `专家团第 ${event.round} 轮开始`);
       setThinkingOpen(true);
       resetThinking();
+      const version = state.runVersion;
       refreshRun().then(() => {
-        if (state.runId) {
+        if (version === state.runVersion && state.runId) {
           openStream(state.runId, (state.run && state.run.last_event_seq) || 0);
         }
       });
@@ -2205,18 +2206,20 @@ function renderArtifacts(items) {
 }
 async function loadArtifacts() {
   if (!state.runId) return;
+  const version = state.runVersion;
   try {
     const data = await api(`/api/runs/${state.runId}/artifacts`);
-    renderArtifacts(data.artifacts || []);
+    if (version === state.runVersion) renderArtifacts(data.artifacts || []);
   } catch (e) { /* no artifacts */ }
 }
 
 async function refreshRun() {
   const runId = state.runId;
   if (!runId) return;
+  const version = state.runVersion;
   try {
     const run = await api(`/api/runs/${runId}`);
-    if (state.runId !== runId) return;
+    if (version !== state.runVersion) return;
     applyRunData(run);
   } catch (e) { /* run might be gone, or token missing */ }
 }
@@ -2249,9 +2252,21 @@ function applyRunData(run) {
   }
 }
 
-function showWelcome() {
+function enterRunView(runId) {
   closeStream(); stopPolling();
-  state.runId = null; state.run = null; state.tasks = []; state.messages = [];
+  state.runId = runId;
+  state.run = null;
+  state.runVersion += 1;
+  if (runId && state.approval && state.approval.run_id !== runId) hideApproval();
+  document.querySelectorAll(".run-item").forEach((el) =>
+    el.classList.toggle("active", el.dataset.id === runId)
+  );
+  return state.runVersion;
+}
+
+function showWelcome() {
+  enterRunView(null);
+  state.tasks = []; state.messages = [];
   clearQuote();
   $("welcomeSection").hidden = false;
   $("runView").hidden = true;
@@ -2260,13 +2275,12 @@ function showWelcome() {
   $("progressWrap").hidden = true;
   $("mainTitle").textContent = "新任务";
   $("chatScroll").scrollTop = 0;
-  document.querySelectorAll(".run-item").forEach((el) => el.classList.remove("active"));
   updateComposerMode();
 }
 
 async function selectRun(id) {
-  closeStream(); stopPolling();
-  state.runId = id; state.tasks = []; state.logCount = 0; state.messages = [];
+  const version = enterRunView(id);
+  state.tasks = []; state.logCount = 0; state.messages = [];
   clearQuote(); resetThinking();
   $("log").innerHTML = ""; $("result").innerHTML = ""; $("errorBox").innerHTML = "";
   $("artifacts").hidden = true; $("artifacts").innerHTML = "";
@@ -2277,8 +2291,8 @@ async function selectRun(id) {
   $("progressWrap").hidden = false;
   $("chatScroll").scrollTop = 0;
   await refreshRun();
+  if (version !== state.runVersion) return;
   setThinkingOpen(!(state.run && TERMINAL.has(state.run.status)));
-  document.querySelectorAll(".run-item").forEach((el) => el.classList.toggle("active", el.dataset.id === id));
   // Replayed history only feeds the event log; live events apply after the
   // server's "live" marker, so stale task.failed events cannot overwrite the
   // state loaded from the database (important right after a retry).
@@ -2294,29 +2308,43 @@ function stopPolling() {
 }
 function startPolling() {
   if (state.poll) return;
-  state.poll = setInterval(() => { refreshRun(); }, 1500);
+  const version = state.runVersion;
+  state.poll = setInterval(() => {
+    if (version === state.runVersion) refreshRun();
+  }, 1500);
 }
 function openStream(runId, after) {
+  if (!runId || runId !== state.runId) return;
   closeStream(); stopPolling();
   if (!window.EventSource) { startPolling(); return; }
-  state.streamLive = false;
+  let live = false;
   const es = new EventSource(`/api/runs/${runId}/events?after=${after}`);
   state.es = es;
+  const isCurrent = () => state.es === es && state.runId === runId;
   es.addEventListener("snapshot", (ev) => {
+    if (!isCurrent()) return;
     let run; try { run = JSON.parse(ev.data); } catch (err) { return; }
-    if (run && run.id === state.runId) applyRunData(run);
+    applyRunData(run);
   });
-  es.addEventListener("live", () => { state.streamLive = true; });
+  es.addEventListener("live", () => {
+    if (isCurrent()) live = true;
+  });
   es.onmessage = (ev) => {
+    if (!isCurrent()) return;
     let e; try { e = JSON.parse(ev.data); } catch (err) { return; }
-    if (!state.streamLive) {
+    if (!e || e.run_id !== runId) return;
+    if (!live) {
       logHistoricalEvent(e);
       return;
     }
     handleEvent(e);
   };
-  es.addEventListener("end", () => { closeStream(); refreshRun(); });
+  es.addEventListener("end", () => {
+    if (!isCurrent()) return;
+    closeStream(); refreshRun();
+  });
   es.onerror = () => {
+    if (!isCurrent()) return;
     closeStream();
     refreshRun();
     // Some proxies break long-lived SSE; fall back to polling.
@@ -4368,19 +4396,26 @@ async function pollApprovals() {
   const active =
     (state.run && !TERMINAL.has(state.run.status)) || state.activeRuns > 0;
   if (!active && !state.approval) return;
+  const version = state.runVersion;
+  const runId = state.runId;
   try {
-    const data = await api("/api/approvals");
+    const data = await api(runId ? `/api/approvals?run_id=${encodeURIComponent(runId)}` : "/api/approvals");
+    if (version !== state.runVersion) return;
     const pending = (data.approvals || []).filter(
-      (item) => !state.approvalHandled.has(item.id)
+      (item) => (!runId || item.run_id === runId) && !state.approvalHandled.has(item.id)
     );
     if (state.approval) {
       if (pending.some((item) => item.id === state.approval.id)) return;
-      state.approval = null;
-      $("approvalModal").hidden = true;
-      stopApprovalAlert();
+      hideApproval();
     }
     if (pending.length) showApproval(pending[0]);
   } catch (err) { /* backend offline: next poll retries */ }
+}
+
+function hideApproval() {
+  state.approval = null;
+  $("approvalModal").hidden = true;
+  stopApprovalAlert();
 }
 
 function showApproval(approval) {
@@ -4415,6 +4450,7 @@ async function resolveApproval(approved, scope = "once") {
     });
     state.approvalHandled.add(current.id);
     if (state.approvalHandled.size > 200) state.approvalHandled.clear();
+    if (state.approval !== current) return;
     toast(
       approved
         ? scope === "run"
@@ -4423,15 +4459,14 @@ async function resolveApproval(approved, scope = "once") {
         : "已拒绝执行"
     );
   } catch (err) {
+    if (state.approval !== current) return;
     toast("审批提交失败：" + err.message);
     $("approvalApprove").disabled = false;
     $("approvalApproveRun").disabled = false;
     $("approvalReject").disabled = false;
     return;
   }
-  state.approval = null;
-  $("approvalModal").hidden = true;
-  stopApprovalAlert();
+  hideApproval();
   setTimeout(pollApprovals, 400);
 }
 
@@ -4731,7 +4766,8 @@ async function submit() {
         workspace: state.deviceId ? state.workspace || null : null,
       }),
     });
-    state.runId = run_id; state.tasks = []; state.logCount = 0; state.messages = [];
+    enterRunView(run_id);
+    state.tasks = []; state.logCount = 0; state.messages = [];
     resetThinking(); setThinkingOpen(true);
     $("log").innerHTML = ""; $("result").innerHTML = ""; $("errorBox").innerHTML = "";
     $("artifacts").hidden = true; $("artifacts").innerHTML = "";

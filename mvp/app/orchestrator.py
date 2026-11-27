@@ -5,6 +5,7 @@ import json
 import time
 import re
 from collections import Counter
+from copy import deepcopy
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from . import tools as tool_registry
@@ -1088,19 +1089,10 @@ class Orchestrator:
             task.error = ""
             task.model_id = None
             task.model_name = None
-            task.steps = 0
-            task.tokens = 0
             task.started_at = None
             task.finished_at = None
-            task.checkpoint = None
             self.store.update_task(task)
 
-        done_tasks = [t for t in run.tasks if t.status == "done"]
-        run.steps = sum(t.steps for t in done_tasks)
-        run.tokens = sum(t.tokens for t in done_tasks)
-        run.prompt_tokens = 0
-        run.completion_tokens = 0
-        run.cost_usd = 0.0
         run.status = "running"
         run.error = ""
         run.result = ""
@@ -1793,19 +1785,13 @@ class Orchestrator:
     ) -> None:
         upstream = self._upstream_summary(run, task)
         saved = task.checkpoint or {}
-        if saved.get("messages"):
-            # Resume after a process restart or a failed attempt. The last
-            # completed tool batch is already in the checkpoint; a tool that
-            # was in flight at crash time may run again (at-least-once).
-            messages = list(saved["messages"])
-            observations = [
-                (str(item[0]), dict(item[1]), str(item[2]))
-                for item in saved.get("observations", [])
-                if isinstance(item, list) and len(item) == 3
-            ]
-            nudged = bool(saved.get("nudged"))
-            start_step = max(0, int(saved.get("next_step") or 0))
+        boundary = self._checkpoint_prefix(saved.get("messages"), saved.get("next_step"))
+        if boundary is not None:
+            end, observations, nudged = boundary
+            messages = saved["messages"][:end]
+            start_step = saved["next_step"]
         else:
+            self._clear_checkpoint(task)
             messages = [
                 {
                     "role": "system",
@@ -2128,6 +2114,65 @@ class Orchestrator:
                 parts.append(f"### {dep.title}\n{dep.result[:1200]}")
         return "\n\n".join(parts)
 
+    @staticmethod
+    def _checkpoint_prefix(
+        messages: Any, next_step: Any,
+    ) -> tuple[int, list[tuple[str, dict[str, Any], str]], bool] | None:
+        """Replay only committed turns; older writers could append an uncommitted tail."""
+        if not isinstance(messages, list) or type(next_step) is not int or next_step < 1:
+            return None
+        pending: dict[str, tuple[str, dict[str, Any]]] = {}
+        observations = []
+        nudged = False
+        turns = 0
+        awaiting_nudge = False
+        for index, message in enumerate(messages):
+            if not isinstance(message, dict):
+                return None
+            role = message.get("role")
+            if pending:
+                call_id = message.get("tool_call_id")
+                if role != "tool" or not isinstance(call_id, str) or call_id not in pending:
+                    return None
+                result = message.get("content")
+                if not isinstance(result, str):
+                    return None
+                name, args = pending.pop(call_id)
+                observations.append((name, args, result))
+                if pending:
+                    continue
+            elif awaiting_nudge:
+                if role != "user":
+                    return None
+                nudged = True
+                awaiting_nudge = False
+            elif role == "assistant":
+                turns += 1
+                calls = message.get("tool_calls", [])
+                if not isinstance(calls, list) or (not calls and turns != 1):
+                    return None
+                for call in calls:
+                    try:
+                        call_id = call["id"]
+                        name = call["function"]["name"]
+                        args = json.loads(call["function"]["arguments"])
+                    except (KeyError, ValueError, TypeError):
+                        return None
+                    if not isinstance(call_id, str) or not call_id or call_id in pending:
+                        return None
+                    if not isinstance(name, str) or not name or not isinstance(args, dict):
+                        return None
+                    pending[call_id] = name, args
+                awaiting_nudge = not calls
+                continue
+            elif role in ("system", "user"):
+                continue
+            else:
+                return None
+            if turns == next_step:
+                return index + 1, observations, nudged
+        return None
+
     def _save_checkpoint(
         self,
         task: TaskState,
@@ -2136,14 +2181,17 @@ class Orchestrator:
         nudged: bool,
         next_step: int,
     ) -> None:
-        task.checkpoint = {
+        boundary = self._checkpoint_prefix(messages, next_step)
+        if boundary is None or boundary[0] != len(messages):
+            return
+        task.checkpoint = deepcopy({
             "messages": messages,
             "observations": [
                 [name, args, result] for name, args, result in observations
             ],
             "nudged": nudged,
             "next_step": next_step,
-        }
+        })
         self.store.update_task(task)
 
     def _clear_checkpoint(self, task: TaskState) -> None:

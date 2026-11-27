@@ -1,0 +1,124 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>M3-2 运行切换回归</title>
+<pre id="report">验证中…</pre>
+<iframe title="集群控制台" style="width:98vw;height:75vh"></iframe>
+<script>
+const frame = document.querySelector("iframe");
+const report = document.getElementById("report");
+const checks = [];
+const streams = [];
+const runs = ["A", "B"].map(id => ({
+  id, goal: `运行 ${id}`, status: "running", tasks: [], messages: [],
+}));
+const approval = id => ({id: `approval-${id}`, run_id: id, tool: "test", args: {command: `command-${id}`}});
+let pendingApprovals = [];
+const delays = new Map();
+
+function delayNext(path) {
+  let release;
+  delays.set(path, new Promise(resolve => { release = resolve; }));
+  return release;
+}
+
+function install(win) {
+  win.fetch = async path => {
+    const url = new URL(path, location.origin);
+    const delay = delays.get(url.pathname);
+    delays.delete(url.pathname);
+    let body = {};
+    if (delay) body = await delay;
+    else if (url.pathname === "/api/auth/session") body = {authenticated: true};
+    else if (url.pathname === "/api/meta") body = {mock: true, agents: [], max_concurrency: 4};
+    else if (url.pathname === "/api/runs") body = {runs};
+    else if (url.pathname === "/api/approvals") {
+      const id = url.searchParams.get("run_id");
+      body = {approvals: pendingApprovals.filter(item => !id || item.run_id === id)};
+    } else body = runs.find(run => url.pathname === `/api/runs/${run.id}`) || {};
+    return Response.json(body);
+  };
+  win.EventSource = class extends EventTarget {
+    constructor(url) { super(); this.url = url; streams.push(this); }
+    close() { this.closed = true; }
+    send(type, data = {}) {
+      const event = new MessageEvent(type, {data: JSON.stringify(data)});
+      if (type === "message") this.onmessage(event);
+      else if (type === "error") this.onerror(event);
+      else this.dispatchEvent(event);
+    }
+    message(run_id, type, payload) { this.send("message", {run_id, type, payload}); }
+  };
+}
+
+function check(label, ok) {
+  checks.push(`${ok ? "PASS" : "FAIL"}  ${label}`);
+  report.textContent = checks.join("\n");
+}
+
+async function runTest() {
+  const markup = await (await fetch("../static/index.html")).text();
+  const loaded = new Promise(resolve => frame.onload = resolve);
+  frame.srcdoc = markup.replace("<script>", "<script>parent.install(window);");
+  await loaded;
+  const win = frame.contentWindow;
+  const doc = frame.contentDocument;
+  const item = id => doc.querySelector(`.run-item[data-id="${id}"]`);
+  const text = id => doc.getElementById(id).textContent;
+  const log = () => text("log");
+  await win.loadRuns();
+  await item("A").onclick();
+  const old = streams.at(-1);
+  pendingApprovals = [approval("A")];
+  await win.pollApprovals();
+  const releaseDecision = delayNext("/api/approvals/approval-A");
+  const decision = win.resolveApproval(false);
+  const releaseApproval = delayNext("/api/approvals");
+  const approvalRequest = win.pollApprovals();
+  const releaseDetail = delayNext("/api/runs/A");
+  const slowSelection = item("A").onclick();
+  await item("B").onclick();
+  const current = streams.at(-1);
+  check("B 选中后立即收起 A 的审批", doc.getElementById("approvalModal").hidden);
+  pendingApprovals = [approval("A"), approval("B")];
+  await win.pollApprovals();
+  releaseApproval({approvals: [approval("A")]});
+  await approvalRequest;
+  releaseDecision({resolved: true});
+  releaseDetail({...runs[0], goal: "迟到的 A"});
+  await Promise.all([slowSelection, decision]);
+  check("迟到的 A 详情不能改变 B 的高亮或替换 B 的连接",
+    item("B").classList.contains("active") && text("mainTitle") === "运行 B" &&
+    streams.at(-1) === current && !current.closed && current.url.includes("/B/events?after=0"));
+
+  old.send("snapshot", {...runs[0], goal: "过期快照"});
+  old.send("live");
+  old.message("A", "tool.approval_required", {tool: "stale-A"});
+  current.message("A", "tool.called", {tool: "wrong-run"});
+  current.message("B", "run.status", {status: "failed", message: "B-history"});
+  check("B 的历史事件写入日志并保留详情状态",
+    log().includes("B-history") && doc.getElementById("runStatusPill").classList.contains("running"));
+  current.send("snapshot", {...runs[1], goal: "B 的快照"});
+  current.send("live");
+  old.send("end");
+  old.send("error");
+  current.message("A", "run.status", {status: "failed"});
+  current.message("B", "tool.result", {result: "B-live"});
+  check("旧连接的 end/error 不关闭 B，B 的快照和实时事件生效",
+    !current.closed && text("mainTitle") === "B 的快照" && log().includes("B-live") &&
+    doc.getElementById("runStatusPill").classList.contains("running"));
+  check("B 的日志和审批只属于 B", !log().includes("stale-A") && !log().includes("wrong-run") &&
+    !doc.getElementById("approvalModal").hidden && text("approvalCommand") === "command-B");
+
+  const releaseFirstB = delayNext("/api/runs/B");
+  const firstB = item("B").onclick();
+  await item("A").onclick();
+  await item("B").onclick();
+  const latest = streams.at(-1);
+  releaseFirstB({...runs[1], goal: "过期的 B"});
+  await firstB;
+  current.send("error");
+  check("B → A → B 也忽略第一次 B 的响应和连接",
+    text("mainTitle") === "运行 B" && streams.at(-1) === latest && !latest.closed);
+}
+runTest().catch(error => { report.textContent += `\nERROR  ${error.stack}`; });
+</script>
