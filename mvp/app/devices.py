@@ -6,8 +6,9 @@ import json
 import os
 import secrets
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
+from weakref import WeakValueDictionary
 
 
 def _wait_seconds() -> float:
@@ -42,6 +43,10 @@ REMOTE_TOOL_OPS = {
 }
 REMOTE_MUTATIONS = frozenset({"write_file", "edit_file", "run_command"})
 OPERATION_RECEIPTS = "operation_receipts_v1"
+OPERATION_CANCEL = "operation_cancel_v1"
+CANCEL_ACK_TIMEOUT = 10.0
+MUTATING_OPS = frozenset(REMOTE_TOOL_OPS[tool] for tool in REMOTE_MUTATIONS)
+OperationState = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
 def operation_digest(name: str, args: dict[str, Any]) -> str:
@@ -54,11 +59,14 @@ class _WorkerConnection:
         self.device_id = device_id
         self.websocket = websocket
         self.receipts = isinstance(capabilities, list) and OPERATION_RECEIPTS in capabilities
+        self.cancellation = isinstance(capabilities, list) and OPERATION_CANCEL in capabilities
         self.pending: dict[str, tuple[asyncio.Future[Any], dict[str, str] | None]] = {}
+        self._cancel_waiters: dict[str, tuple[asyncio.Future[str], dict[str, str] | None]] = {}
 
     async def call(
         self, op: str, args: dict[str, Any], timeout: float, *,
         operation: dict[str, str] | None = None, on_dispatch: Callable[[], None] | None = None,
+        on_state: OperationState | None = None,
     ) -> Any:
         if op == "operation.status" and not self.receipts:
             raise RuntimeError("此 Worker 不支持查询持久化操作回执")
@@ -80,9 +88,50 @@ class _WorkerConnection:
                 raise DeviceDisconnected(
                     f"设备连接已断开：{type(exc).__name__}: {exc}"
                 ) from exc
+            if on_state is not None:
+                await on_state("dispatched", {})
             return await asyncio.wait_for(future, timeout=timeout)
+        except (asyncio.CancelledError, TimeoutError):
+            if op in MUTATING_OPS:
+                status, details = await self._stop_mutation(call_id, operation, on_state)
+                if on_state is not None:
+                    await on_state(status, details)
+            raise
+        except DeviceDisconnected:
+            if on_state is not None:
+                await on_state("unknown", {"reason": "设备断开，无法确认操作结果"})
+            raise
         finally:
             self.pending.pop(call_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()
+            elif not future.done():
+                future.cancel()
+
+    async def _stop_mutation(
+        self, call_id: str, operation: dict[str, str] | None, on_state: OperationState | None,
+    ) -> tuple[str, dict[str, Any]]:
+        if not self.cancellation:
+            return "unknown", {"reason": "Worker 不支持取消确认"}
+        if on_state is not None:
+            await on_state("cancelling", {})
+        future = asyncio.get_running_loop().create_future()
+        self._cancel_waiters[call_id] = (future, operation)
+        payload: dict[str, Any] = {"type": "cancel", "id": call_id}
+        if operation is not None:
+            payload["operation"] = operation
+        try:
+            async with asyncio.timeout(CANCEL_ACK_TIMEOUT):
+                await self.websocket.send_json(payload)
+                if await future == "cancelled":
+                    return "cancelled", {"phase": "worker"}
+            return "unknown", {"reason": "Worker 未确认操作停止"}
+        except TimeoutError:
+            return "unknown", {"reason": "等待 Worker 取消确认超时"}
+        except Exception:
+            return "unknown", {"reason": "设备断开，无法确认操作停止"}
+        finally:
+            self._cancel_waiters.pop(call_id, None)
             if future.done() and not future.cancelled():
                 future.exception()
             elif not future.done():
@@ -108,6 +157,19 @@ class _WorkerConnection:
             if not future.done():
                 future.set_exception(DeviceDisconnected(reason))
         self.pending.clear()
+        for future, _ in list(self._cancel_waiters.values()):
+            if not future.done():
+                future.set_exception(DeviceDisconnected(reason))
+        self._cancel_waiters.clear()
+
+    def resolve_cancel(self, message: dict[str, Any]) -> None:
+        call_id = str(message.get("id") or "")
+        pending = self._cancel_waiters.get(call_id)
+        if pending is None:
+            return
+        future, operation = pending
+        if not future.done() and message.get("operation") == operation:
+            future.set_result(message.get("status"))
 
 
 class DeviceHub:
@@ -116,6 +178,7 @@ class DeviceHub:
     def __init__(self) -> None:
         self._connections: dict[str, _WorkerConnection] = {}
         self._online_events: dict[str, asyncio.Event] = {}
+        self._mutation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def online(self, device_id: str | None) -> bool:
         return bool(device_id and device_id in self._connections)
@@ -126,6 +189,15 @@ class DeviceHub:
     def supports_receipts(self, device_id: str) -> bool:
         connection = self._connections.get(device_id)
         return bool(connection and connection.receipts)
+
+    def supports_cancellation(self, device_id: str) -> bool:
+        connection = self._connections.get(device_id)
+        return bool(connection and connection.cancellation)
+
+    def resolve_cancel(self, device_id: str, message: dict[str, Any], websocket: Any = None) -> None:
+        current = self._connections.get(device_id)
+        if current is not None and (websocket is None or current.websocket is websocket):
+            current.resolve_cancel(message)
 
     def _online_event(self, device_id: str) -> asyncio.Event:
         event = self._online_events.get(device_id)
@@ -199,25 +271,24 @@ class DeviceHub:
         timeout: float = 120.0,
         wait: float | None = None,
         *, operation: dict[str, str] | None = None, on_dispatch: Callable[[], None] | None = None,
+        on_state: OperationState | None = None,
     ) -> Any:
+        if op in MUTATING_OPS:
+            return await self._call_mutation(
+                device_id, op, args, timeout, wait, operation=operation,
+                on_dispatch=on_dispatch, on_state=on_state,
+            )
         grace = _wait_seconds() if wait is None else max(0.0, wait)
         # Only read-only operations are safe to retry after a reconnect.
         attempts = 2 if op in ("fs.list", "fs.read") else 1
         last_error: Exception | None = None
 
         for attempt in range(attempts):
-            connection = self._connections.get(device_id)
-            if connection is None:
-                if not await self.wait_online(device_id, grace):
-                    raise RuntimeError(
-                        f"目标设备已离线，等待 {grace:.0f} 秒仍未重连；请确认设备端 worker 还在运行"
-                    )
-                connection = self._connections.get(device_id)
-                if connection is None:
-                    raise RuntimeError("目标设备未连接")
-
+            connection = await self._connection_for(device_id, grace)
             try:
-                return await connection.call(op, args, timeout, operation=operation, on_dispatch=on_dispatch)
+                return await connection.call(
+                    op, args, timeout, operation=operation, on_dispatch=on_dispatch, on_state=on_state,
+                )
             except DeviceDisconnected as exc:
                 last_error = exc
                 if attempt + 1 >= attempts:
@@ -235,6 +306,61 @@ class DeviceHub:
                     ) from exc
 
         raise last_error or RuntimeError("目标设备未连接")
+
+    async def _call_mutation(
+        self,
+        device_id: str,
+        op: str,
+        args: dict[str, Any],
+        timeout: float,
+        wait: float | None,
+        *,
+        operation: dict[str, str] | None,
+        on_dispatch: Callable[[], None] | None,
+        on_state: OperationState | None,
+    ) -> Any:
+        operation_id = str((operation or {}).get("id") or secrets.token_hex(8))
+        lock = self._mutation_locks.get(device_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._mutation_locks[device_id] = lock
+        dispatched = False
+
+        async def mutation_state(status: str, payload: dict[str, Any]) -> None:
+            if on_state is not None:
+                await on_state(status, {**payload, "operation_id": operation_id})
+
+        def dispatch() -> None:
+            nonlocal dispatched
+            if on_dispatch is not None:
+                on_dispatch()
+            dispatched = True
+
+        try:
+            if lock.locked():
+                await mutation_state("queued", {})
+            async with lock:
+                connection = await self._connection_for(device_id, wait)
+                return await connection.call(
+                    op, args, timeout, operation=operation, on_state=mutation_state, on_dispatch=dispatch,
+                )
+        except asyncio.CancelledError:
+            if not dispatched:
+                await mutation_state("cancelled", {"phase": "queued"})
+            raise
+
+    async def _connection_for(self, device_id: str, wait: float | None) -> _WorkerConnection:
+        grace = _wait_seconds() if wait is None else max(0.0, wait)
+        connection = self._connections.get(device_id)
+        if connection is None:
+            if not await self.wait_online(device_id, grace):
+                raise RuntimeError(
+                    f"目标设备已离线，等待 {grace:.0f} 秒仍未重连；请确认设备端 worker 还在运行"
+                )
+            connection = self._connections.get(device_id)
+        if connection is None:
+            raise RuntimeError("目标设备未连接")
+        return connection
 
 
 class RemoteWorkspace:
@@ -261,7 +387,9 @@ class RemoteWorkspace:
 
     async def call(
         self, tool: str, args: dict[str, Any], *,
-        operation: dict[str, str] | None = None, on_dispatch: Callable[[], None] | None = None,
+        operation: dict[str, str] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+        on_state: OperationState | None = None,
     ) -> str:
         op = REMOTE_TOOL_OPS.get(tool)
         if op is None:
@@ -274,11 +402,17 @@ class RemoteWorkspace:
             except (TypeError, ValueError):
                 timeout = 150.0
         if operation is None:
-            result = await self.hub.call(self.device_id, op, payload, timeout=timeout)
+            kwargs = {"timeout": timeout}
+            if on_state is not None:
+                kwargs["on_state"] = on_state
+            result = await self.hub.call(self.device_id, op, payload, **kwargs)
         else:
-            result = await self.hub.call(
-                self.device_id, op, payload, timeout=timeout, operation=operation, on_dispatch=on_dispatch,
-            )
+            kwargs = {"timeout": timeout, "operation": operation}
+            if on_dispatch is not None:
+                kwargs["on_dispatch"] = on_dispatch
+            if on_state is not None:
+                kwargs["on_state"] = on_state
+            result = await self.hub.call(self.device_id, op, payload, **kwargs)
         if isinstance(result, str):
             return result
         return json.dumps(result, ensure_ascii=False)

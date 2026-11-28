@@ -1099,6 +1099,7 @@ async def call(
     receipt: dict[str, Any] | None = None,
     operation: dict[str, str] | None = None,
     on_dispatch: Any = None,
+    on_state: Any = None,
 ) -> str:
     if name.startswith("mcp__"):
         manager = ctx.get("mcp")
@@ -1120,9 +1121,11 @@ async def call(
                 raise ValueError("命令执行已禁用（ENABLE_SHELL=0）")
             _check_command(str(args.get("command") or ""))
         if operation is None:
-            result = await remote.call(name, args)
+            result = await remote.call(name, args, on_state=on_state)
         else:
-            result = await remote.call(name, args, operation=operation, on_dispatch=on_dispatch)
+            result = await remote.call(
+                name, args, operation=operation, on_dispatch=on_dispatch, on_state=on_state,
+            )
     else:
         tool = TOOLS.get(name)
         if tool is None:

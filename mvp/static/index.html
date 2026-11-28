@@ -2403,7 +2403,7 @@ function openStream(runId, after) {
 
 function logHistoricalEvent(e) {
   const p = e.payload || {};
-  if (e.type === "tool.called" || e.type === "tool.result" || e.type === "tool.unknown") {
+  if (["tool.called", "tool.result", "tool.unknown", "device.operation"].includes(e.type)) {
     logToolEvent(e.type, p);
     return;
   }
@@ -2435,6 +2435,18 @@ function logToolEvent(type, payload) {
     return;
   }
   const label = [payload.tool, payload.operation_id].filter(Boolean).join(" · ");
+  if (type === "device.operation") {
+    const message = {
+      queued: "等待设备执行",
+      dispatched: "已发往设备",
+      cancelling: "等待设备确认停止",
+      cancelled: payload.phase === "queued" ? "排队时取消，未派发" : "设备已确认操作停止",
+      unknown: "设备操作结果未知，需人工核对",
+    }[payload.status];
+    if (message) appendLog(payload.status === "unknown" ? "err" : "tool", "设备",
+      [label, message, payload.reason].filter(Boolean).join(" · "));
+    return;
+  }
   if (type === "tool.called") {
     appendLog("tool", "TOOL", `${label} · 请求 ${JSON.stringify(payload.args || {}).slice(0, 160)}`);
     return;
@@ -2540,6 +2552,7 @@ function handleEvent(e) {
     case "tool.called":
     case "tool.result":
     case "tool.unknown":
+    case "device.operation":
       logToolEvent(e.type, p);
       break;
     case "tool.approval_required":
@@ -3437,6 +3450,7 @@ function renderDeviceList() {
             <b>${esc(device.name)}</b>
             <span class="mcp-badge ${device.online ? "on" : "off"}">${device.online ? "在线" : "离线"}</span>
             ${device.online && device.operation_receipts === false ? `<span class="mcp-badge">断线后需人工确认写入</span>` : ""}
+            ${device.online && device.operation_cancel === false ? `<span class="mcp-badge">取消需人工确认进程状态</span>` : ""}
             ${device.platform ? `<span class="mcp-badge">${esc(device.platform)}</span>` : ""}
           </div>
           <div class="mcp-meta">${(device.workspaces || []).length ? (device.workspaces || []).map((root) => esc(root)).join("<br>") : "尚未上报工作区"}</div>

@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import hashlib
 import json
 import os
 import platform
+import signal
 import socket
 import sqlite3
 import sys
 import time
 from pathlib import Path
 from contextlib import closing
+from ctypes import wintypes
 from typing import Any
 
 import websockets
@@ -20,6 +23,7 @@ MAX_FILE_BYTES = 200_000
 MAX_WRITE_BYTES = 1_000_000
 MAX_OUTPUT = 200_000
 OPERATION_RECEIPTS = "operation_receipts_v1"
+OPERATION_CANCEL = "operation_cancel_v1"
 
 # This worker is also distributed standalone; keep its policy in sync with app.tools.
 _SECRET_ENV_NAMES = {
@@ -60,6 +64,103 @@ class WorkspaceError(ValueError):
     pass
 
 
+class CommandCancelled(WorkspaceError):
+    pass
+
+
+class _WindowsJob:
+    class Accounting(ctypes.Structure):
+        _fields_ = [
+            ("times", ctypes.c_int64 * 4),
+            ("total_page_faults", wintypes.DWORD),
+            ("total_processes", wintypes.DWORD),
+            ("active_processes", wintypes.DWORD),
+            ("terminated_processes", wintypes.DWORD),
+        ]
+
+    def __init__(self) -> None:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle, integer, pointer = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
+        for name, result, args in (
+            ("CreateJobObjectW", handle, (pointer, wintypes.LPCWSTR)),
+            ("OpenProcess", handle, (integer, wintypes.BOOL, integer)),
+            ("AssignProcessToJobObject", wintypes.BOOL, (handle, handle)),
+            ("TerminateJobObject", wintypes.BOOL, (handle, integer)),
+            ("QueryInformationJobObject", wintypes.BOOL, (handle, integer, pointer, integer, pointer)),
+            ("CloseHandle", wintypes.BOOL, (handle,)),
+        ):
+            function = getattr(kernel, name)
+            function.restype, function.argtypes = result, args
+        self.kernel = kernel
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def assign(self, pid: int) -> None:
+        process = self.kernel.OpenProcess(0x0101, False, pid)
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not self.kernel.AssignProcessToJobObject(self.handle, process):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.kernel.CloseHandle(process)
+
+    async def terminate(self) -> None:
+        if not self.kernel.TerminateJobObject(self.handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        accounting = self.Accounting()
+        deadline = time.monotonic() + 5
+        while True:
+            if not self.kernel.QueryInformationJobObject(
+                self.handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if accounting.active_processes == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError("等待 Windows Job 进程退出超时")
+            await asyncio.sleep(0.02)
+
+    def close(self) -> None:
+        self.kernel.CloseHandle(self.handle)
+
+
+async def _terminate_process_tree(process: asyncio.subprocess.Process, job: _WindowsJob | None) -> None:
+    if job is not None:
+        await job.terminate()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    await asyncio.wait_for(process.wait(), timeout=5)
+    if job is None:
+        await asyncio.wait_for(_wait_for_process_group(process.pid), timeout=5)
+
+
+async def _wait_for_process_group(group: int) -> None:
+    if sys.platform != "linux":
+        return
+    while True:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return
+        proc = Path("/proc")
+        if (proc / "self" / "stat").is_file():
+            for path in proc.glob("[0-9]*/stat"):
+                try:
+                    state, _, process_group, *_ = path.read_text(errors="replace").rsplit(")", 1)[-1].split()
+                except (FileNotFoundError, ProcessLookupError, ValueError):
+                    continue
+                if process_group == str(group) and state not in ("Z", "X"):
+                    break
+            else:
+                return
+        await asyncio.sleep(0.02)
+
+
 class Worker:
     def __init__(
         self, roots: list[Path], *, allow_shell: bool = True, journal_path: Path | None = None,
@@ -67,6 +168,10 @@ class Worker:
         self.roots = [root.expanduser().resolve() for root in roots]
         self.allow_shell = allow_shell
         self.journal_path = journal_path.expanduser().resolve() if journal_path is not None else None
+        self.active_calls: dict[str, asyncio.subprocess.Process] = {}
+        self._call_jobs: dict[str, asyncio.Task[Any]] = {}
+        self._stopping_jobs: set[asyncio.Task[Any]] = set()
+        self._mutation_lock = asyncio.Lock()
         if self.journal_path is not None:
             self.journal_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.journal_path)) as db, db:
@@ -77,7 +182,10 @@ class Worker:
 
     @property
     def capabilities(self) -> list[str]:
-        return [OPERATION_RECEIPTS] if self.journal_path is not None else []
+        capabilities = [OPERATION_CANCEL]
+        if self.journal_path is not None:
+            capabilities.insert(0, OPERATION_RECEIPTS)
+        return capabilities
 
     def resolve(self, workspace: str, relative: str) -> tuple[Path, Path]:
         try:
@@ -107,7 +215,7 @@ class Worker:
         except ValueError:
             return str(target)
 
-    async def handle(self, op: str, args: dict[str, Any]) -> Any:
+    async def handle(self, op: str, args: dict[str, Any], *, call_id: str = "") -> Any:
         workspace = str(args.get("workspace") or "")
         if op == "fs.list":
             return self.list_files(workspace, args)
@@ -118,7 +226,7 @@ class Worker:
         if op == "fs.edit":
             return self.edit_file(workspace, args)
         if op == "shell.run":
-            return await self.run_command(workspace, args)
+            return await self.run_command(workspace, args, call_id=call_id)
         raise WorkspaceError(f"未知操作: {op}")
 
     async def handle_call(self, device_id: str, message: dict[str, Any]) -> dict[str, Any]:
@@ -126,20 +234,48 @@ class Worker:
         operation = message.get("operation")
         if operation is not None:
             reply["operation"] = operation
+        op = str(message.get("op") or "")
         try:
-            op = str(message.get("op") or "")
             args = dict(message.get("args") or {})
-            if operation is None:
-                if op == "operation.status":
-                    raise WorkspaceError("缺少操作标识")
-                result = await self.handle(op, args)
+            call_id = str(message.get("id") or "")
+            if op in ("fs.write", "fs.edit", "shell.run"):
+                if call_id in self._call_jobs:
+                    raise WorkspaceError("重复的调用 ID")
+                job = asyncio.create_task(self._mutate(device_id, op, args, operation, call_id))
+                self._call_jobs[call_id] = job
+                try:
+                    result = await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    self._cancel_job(job)
+                    await asyncio.wait({job})
+                    if job.cancelled():
+                        raise CommandCancelled("操作尚未执行，已取消") from None
+                    result = job.result()
+                finally:
+                    self._call_jobs.pop(call_id, None)
+                    self._stopping_jobs.discard(job)
             else:
-                result = await self._recorded_call(device_id, op, args, operation)
+                result = await self._execute_call(device_id, op, args, operation, call_id)
             return {**reply, "ok": True, "result": result}
+        except CommandCancelled as exc:
+            return {**reply, "ok": False, "cancelled": True, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - report the tool boundary failure to the controller
             return {**reply, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    async def _recorded_call(self, device_id: str, op: str, args: dict[str, Any], operation: Any) -> Any:
+    async def _execute_call(self, device_id: str, op: str, args: dict[str, Any], operation: Any, call_id: str) -> Any:
+        if operation is not None:
+            return await self._recorded_call(device_id, op, args, operation, call_id=call_id)
+        if op == "operation.status":
+            raise WorkspaceError("缺少操作标识")
+        return await self.handle(op, args, call_id=call_id)
+
+    async def _mutate(self, device_id: str, op: str, args: dict[str, Any], operation: Any, call_id: str) -> Any:
+        async with self._mutation_lock:
+            return await self._execute_call(device_id, op, args, operation, call_id)
+
+    async def _recorded_call(
+        self, device_id: str, op: str, args: dict[str, Any], operation: Any, *, call_id: str = "",
+    ) -> Any:
         if self.journal_path is None:
             raise WorkspaceError("此 Worker 未启用操作回执")
         if not isinstance(operation, dict) or set(operation) != {"id", "run_id", "task_id", "digest"} or not all(
@@ -170,7 +306,7 @@ class Worker:
                 raise WorkspaceError("操作结果未知或标识冲突")
             result = json.loads(entry[1])
         else:
-            result = await self.handle(op, args)
+            result = await self.handle(op, args, call_id=call_id)
             with closing(sqlite3.connect(self.journal_path)) as db, db:
                 db.execute("UPDATE receipts SET result=? WHERE device=? AND id=?", (json.dumps(result), *key))
         return {"status": "confirmed", "result": result} if lookup else result
@@ -316,7 +452,9 @@ class Worker:
             pass
         return "unverified"
 
-    async def run_command(self, workspace: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def run_command(
+        self, workspace: str, args: dict[str, Any], *, call_id: str = "",
+    ) -> dict[str, Any]:
         if not self.allow_shell:
             raise WorkspaceError("设备端已禁用命令执行")
         command = str(args.get("command") or "").strip()
@@ -340,19 +478,52 @@ class Worker:
         except (TypeError, ValueError):
             timeout = 60
         timeout = max(1, min(timeout, 600))
-        process = await asyncio.create_subprocess_shell(
-            command,
-            cwd=str(cwd),
-            env=_child_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
+        job = _WindowsJob() if os.name == "nt" else None
+        process = None
+        options = dict(cwd=str(cwd), env=_child_env(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        if job is None:
+            create = asyncio.create_subprocess_shell(command, start_new_session=True, **options)
+        else:
+            launcher = "import subprocess,sys; sys.exit(subprocess.call(sys.argv[1],shell=True) if sys.stdin.buffer.read(1) else 1)"
+            create = asyncio.create_subprocess_exec(
+                sys.executable, "-I", "-c", launcher, command, stdin=asyncio.subprocess.PIPE, **options,
+            )
+        starting = asyncio.create_task(create)
         try:
-            output, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
-            raise WorkspaceError(f"命令超时（{timeout} 秒）")
+            process = await asyncio.shield(starting)
+            if job is not None:
+                try:
+                    job.assign(process.pid)
+                except OSError:
+                    await process.communicate()
+                    raise
+            if call_id:
+                self.active_calls[call_id] = process
+            output, _ = await asyncio.wait_for(process.communicate(b"\n" if job is not None else None), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            async def stop() -> None:
+                if process is None:
+                    spawned = await starting
+                    if job is not None:
+                        await spawned.communicate()
+                    else:
+                        await _terminate_process_tree(spawned, None)
+                else:
+                    await _terminate_process_tree(process, job)
+
+            stopping = asyncio.create_task(stop())
+            try:
+                await asyncio.shield(stopping)
+            except asyncio.CancelledError:
+                await stopping
+                raise CommandCancelled("命令已取消，已确认进程退出") from None
+            if isinstance(exc, asyncio.CancelledError):
+                raise CommandCancelled("命令已取消，已确认进程退出") from None
+            raise WorkspaceError(f"命令超时（{timeout} 秒）") from None
+        finally:
+            self.active_calls.pop(call_id, None)
+            if job is not None:
+                job.close()
         text = output.decode("utf-8", errors="replace")
         after = {path: self._file_fingerprint(workspace, path) for path in before}
         evidence = [
@@ -371,11 +542,26 @@ class Worker:
             "truncated": len(text) > MAX_OUTPUT,
         }
 
+    async def cancel_call(self, call_id: str) -> dict[str, Any]:
+        task = self._call_jobs.get(call_id)
+        if task is None:
+            return {"id": call_id, "status": "unknown"}
+        self._cancel_job(task)
+        await asyncio.wait({task})
+        if task.cancelled() or isinstance(task.exception(), CommandCancelled):
+            return {"id": call_id, "status": "cancelled"}
+        return {"id": call_id, "status": "unknown"}
+
+    def _cancel_job(self, task: asyncio.Task[Any]) -> None:
+        if not task.done() and task not in self._stopping_jobs:
+            self._stopping_jobs.add(task)
+            task.cancel()
+
 
 async def heartbeat(websocket: Any) -> None:
     while True:
         await asyncio.sleep(20)
-        await websocket.send_json({"type": "heartbeat", "ts": time.time()})
+        await websocket.send(json.dumps({"type": "heartbeat", "ts": time.time()}))
 
 
 async def run_session(uri: str, token: str, worker: Worker, name: str) -> None:
@@ -405,18 +591,49 @@ async def run_session(uri: str, token: str, worker: Worker, name: str) -> None:
             raise RuntimeError(f"server rejected worker: {welcome}")
         log(f"connected as {welcome.get('name')} ({welcome.get('device_id')})")
         hb = asyncio.create_task(heartbeat(websocket))
+        calls: dict[str, tuple[asyncio.Task[None], Any]] = {}
+
+        async def execute(message: dict[str, Any]) -> None:
+            call_id = str(message.get("id") or "")
+            try:
+                reply = await worker.handle_call(str(welcome["device_id"]), message)
+                await websocket.send(json.dumps(reply, ensure_ascii=False))
+            except websockets.exceptions.ConnectionClosed:
+                pass
+            finally:
+                calls.pop(call_id, None)
+
         try:
             async for raw in websocket:
                 try:
                     message = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(message, dict) or message.get("type") != "call":
+                if not isinstance(message, dict):
                     continue
-                reply = await worker.handle_call(str(welcome["device_id"]), message)
-                await websocket.send(json.dumps(reply, ensure_ascii=False))
+                call_id = message.get("id")
+                if not isinstance(call_id, str) or not call_id or len(call_id) > 100:
+                    continue
+                operation = message.get("operation")
+                if message.get("type") == "call" and call_id not in calls:
+                    calls[call_id] = (asyncio.create_task(execute(message)), operation)
+                elif message.get("type") == "cancel":
+                    await asyncio.sleep(0)
+                    if call_id in calls and calls[call_id][1] == operation:
+                        acknowledgement = await worker.cancel_call(call_id)
+                    else:
+                        acknowledgement = {"id": call_id, "status": "unknown"}
+                    await websocket.send(json.dumps({
+                        "type": "cancel_ack",
+                        **acknowledgement,
+                        **({"operation": operation} if isinstance(operation, dict) else {}),
+                    }, ensure_ascii=False))
         finally:
             hb.cancel()
+            pending = [call for call, _ in calls.values()]
+            for call in pending:
+                call.cancel()
+            await asyncio.gather(hb, *pending, return_exceptions=True)
 
 
 async def main_async(args: argparse.Namespace) -> None:

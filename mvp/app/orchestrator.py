@@ -1924,7 +1924,9 @@ class Orchestrator:
             if boundary is None or boundary[0] != len(messages) + len(entries):
                 raise ValueError("批次消息无效")
             for entry in entries:
-                if not entry["id"] or entry["status"] not in ("pending", "dispatched", "confirmed", "unknown"):
+                if not entry["id"] or entry["status"] not in (
+                    "pending", "dispatched", "confirmed", "unknown", "cancelled",
+                ):
                     raise ValueError("操作状态无效")
             calls = [ToolCall(raw["id"], name, args) for raw, (name, args, _) in zip(raw_calls, boundary[1][-len(entries):])]
         except (KeyError, IndexError, ValueError, TypeError) as exc:
@@ -1978,6 +1980,23 @@ class Orchestrator:
         ):
             raise RuntimeError(f"操作 {entry['id']} 的目标或参数已变更，请人工核对")
 
+        if entry["status"] == "cancelled":
+            return json.dumps({"error": "原操作已取消，未重新派发"}, ensure_ascii=False)
+
+        async def operation_state(status: str, payload: dict[str, Any]) -> None:
+            if status == "cancelled" and (payload.get("phase") == "worker" or run.cancelled):
+                entry["status"] = "cancelled"
+                self.store.update_task(task)
+            elif status == "unknown":
+                entry["status"] = "unknown"
+                self.store.update_task(task)
+            await self.bus.publish(
+                run.id,
+                "device.operation",
+                {"tool": call.name, **payload, "status": status},
+                task.id,
+            )
+
         def dispatch(approval_id: str | None) -> None:
             self._check_stopping(run)
             self._check_deadline(run)
@@ -1998,7 +2017,7 @@ class Orchestrator:
                     self.store.update_task(task)
                 return await self._invoke_tool(
                     run, task, ctx, call, entry["id"], receipt, operation=operation, on_dispatch=dispatch,
-                    requires_approval=bool(entry.get("requires_approval")),
+                    on_state=operation_state, requires_approval=bool(entry.get("requires_approval")),
                 )
             if entry.get("recoverable") and remote is not None and operation is not None:
                 reply = await remote.lookup_receipt(operation)
@@ -2012,11 +2031,13 @@ class Orchestrator:
             else:
                 detail = "当前工具或 Worker 无法查询持久化回执"
         except asyncio.CancelledError:
-            if entry["status"] != "pending":
+            if entry["status"] not in ("pending", "cancelled"):
                 entry["status"] = "unknown"
                 self.store.update_task(task)
             raise
         except Exception as exc:  # noqa: BLE001 - ambiguous transport or tool error
+            if entry["status"] == "cancelled":
+                return json.dumps({"error": "设备已确认停止超时操作"}, ensure_ascii=False)
             if entry["status"] == "pending":
                 if call.name == "run_command" and remote is None and isinstance(exc, ValueError):
                     return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
@@ -2037,6 +2058,7 @@ class Orchestrator:
         operation_id: str, receipt: dict[str, Any], *,
         operation: dict[str, str] | None = None,
         on_dispatch: Callable[[str | None], None] | None = None,
+        on_state: Callable[[str, dict[str, Any]], Any] | None = None,
         requires_approval: bool = False,
     ) -> str:
         approval = None
@@ -2060,7 +2082,8 @@ class Orchestrator:
             if on_dispatch is not None:
                 if operation is not None or call.name == "run_command":
                     return await tool_registry.call(
-                        call.name, call.arguments, ctx, receipt=receipt, operation=operation, on_dispatch=dispatch,
+                        call.name, call.arguments, ctx, receipt=receipt, operation=operation,
+                        on_dispatch=dispatch, on_state=on_state,
                     )
                 dispatch()
             return await tool_registry.call(call.name, call.arguments, ctx, receipt=receipt)

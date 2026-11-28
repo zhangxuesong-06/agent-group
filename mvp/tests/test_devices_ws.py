@@ -6,7 +6,7 @@ import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from mvp.app import main
-from mvp.app.devices import DeviceHub, hash_worker_token, new_worker_token
+from mvp.app.devices import OPERATION_CANCEL, DeviceHub, hash_worker_token, new_worker_token
 
 
 class FakeWebSocket:
@@ -140,7 +140,7 @@ def test_worker_heartbeat_marks_device_online(client, paired_device):
     assert main.store.get_device(device["id"])["last_seen"] >= before
 
 
-@pytest.mark.parametrize("capabilities", [[], ["operation_receipts_v1"]])
+@pytest.mark.parametrize("capabilities", [[], ["operation_receipts_v1"], [OPERATION_CANCEL]])
 def test_connected_worker_reports_receipt_support(client, paired_device, capabilities):
     _, token = paired_device
     login(client)
@@ -150,4 +150,5 @@ def test_connected_worker_reports_receipt_support(client, paired_device, capabil
         ws.send_json({"type": "heartbeat"})
         assert ws.receive_json()["type"] == "pong"
         device = client.get("/api/devices").json()["devices"][0]
-        assert device["online"] and device["operation_receipts"] == bool(capabilities)
+        assert device["online"] and device["operation_receipts"] == ("operation_receipts_v1" in capabilities)
+        assert device["operation_cancel"] == (OPERATION_CANCEL in capabilities)

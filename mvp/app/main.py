@@ -773,6 +773,7 @@ async def list_devices() -> dict:
         devices.append({
             **device, "online": device["id"] in online,
             "operation_receipts": device_hub.supports_receipts(device["id"]),
+            "operation_cancel": device_hub.supports_cancellation(device["id"]),
         })
     return {"devices": devices}
 
@@ -969,6 +970,8 @@ async def worker_socket(websocket: WebSocket, token: str = Query(default="")) ->
             kind = message.get("type")
             if kind == "result":
                 device_hub.resolve(device_id, message, websocket)
+            elif kind == "cancel_ack":
+                device_hub.resolve_cancel(device_id, message, websocket)
             elif kind in ("heartbeat", "ping"):
                 store.update_device(device_id, last_seen=time.time())
                 await websocket.send_json({"type": "pong"})

@@ -134,14 +134,22 @@ async function runTest() {
   old.message("A", "tool.approval_required", {tool: "stale-A"});
   current.message("A", "tool.called", {tool: "wrong-run"});
   current.message("B", "run.status", {status: "failed", message: "B-history"});
+  current.message("B", "device.operation", {operation_id: "queued-B", status: "cancelled", phase: "queued"});
   check("B 的历史事件写入日志并保留详情状态",
     log().includes("B-history") && doc.getElementById("runStatusPill").classList.contains("running"));
+  check("历史回放区分排队取消和设备确认", log().includes("queued-B · 排队时取消，未派发"));
   current.send("snapshot", {...runs[1], goal: "B 的快照"});
   current.send("live");
   old.send("end");
   old.send("error");
   current.message("A", "run.status", {status: "failed"});
   current.message("B", "tool.result", {result: "B-live"});
+  old.message("A", "device.operation", {operation_id: "stale-device-A", status: "unknown"});
+  current.message("B", "device.operation", {operation_id: "unknown-B", status: "unknown"});
+  current.message("B", "device.operation", {operation_id: "stopped-B", status: "cancelled", phase: "worker"});
+  check("实时日志区分设备确认与结果未知，并忽略旧运行消息",
+    log().includes("stopped-B · 设备已确认操作停止") && log().includes("unknown-B · 设备操作结果未知") &&
+    !log().includes("stale-device-A"));
   check("旧连接的 end/error 不关闭 B，B 的快照和实时事件生效",
     !current.closed && text("mainTitle") === "B 的快照" && log().includes("B-live") &&
     doc.getElementById("runStatusPill").classList.contains("running"));
