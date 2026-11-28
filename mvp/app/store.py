@@ -326,6 +326,15 @@ class Store:
             ).fetchone()
         return row["status"] if row else None
 
+    def record_model_usage(self, run: RunState, task: TaskState | None) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE runs SET usage=? WHERE id=?", (self._usage_json(run), run.id))
+            if task is not None:
+                self._conn.execute(
+                    "UPDATE tasks SET steps=?, tokens=? WHERE id=?",
+                    (task.steps, task.tokens, task.id),
+                )
+
     def get_run(
         self, run_id: str, *, include_checkpoint: bool = False
     ) -> dict[str, Any] | None:
@@ -497,6 +506,14 @@ class Store:
             item["task_counts"] = by_run.get(item["id"], {})
             out.append(item)
         return out
+
+    def interrupted_run_ids(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM runs WHERE status IN ('planning', 'running', 'cancelling')"
+                " ORDER BY created_at DESC"
+            ).fetchall()
+        return [row["id"] for row in rows]
 
     # ---------- devices ----------
 
@@ -1255,7 +1272,7 @@ class Store:
                 "tokens": run.tokens,
                 "prompt_tokens": run.prompt_tokens,
                 "completion_tokens": run.completion_tokens,
-                "cost_usd": round(run.cost_usd, 6),
+                "cost_usd": run.cost_usd,
                 "deadline_at": run.deadline_at,
             },
             ensure_ascii=False,

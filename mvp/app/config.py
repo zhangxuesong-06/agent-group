@@ -177,6 +177,7 @@ class Settings:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self.max_concurrency = max(1, self.max_concurrency)
         if not self.access_token.strip():
             self.access_token = _resolve_access_token(self.base_dir)
         self.access_token = self.access_token.strip()

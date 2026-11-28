@@ -29,6 +29,8 @@ class LLMError(RuntimeError):
 
 # Called with (text, kind) where kind is "content" or "reasoning".
 DeltaCallback = Callable[[str, str], Awaitable[None]]
+ANTHROPIC_OUTPUT_LIMIT = 4096
+ESTIMATED_OUTPUT_TOKENS = 1024
 
 
 def estimate_tokens(value: Any) -> int:
@@ -37,6 +39,14 @@ def estimate_tokens(value: Any) -> int:
     else:
         text = json.dumps(value, ensure_ascii=False)
     return max(1, len(text) // 3) if text else 0
+
+
+def estimate_request_tokens(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, api_style: str,
+) -> tuple[int, int]:
+    prompt = estimate_tokens(messages) + (estimate_tokens(tools) if tools else 0)
+    completion = ANTHROPIC_OUTPUT_LIMIT if api_style == "anthropic" else ESTIMATED_OUTPUT_TOKENS
+    return prompt, completion
 
 
 class LLMClient:
@@ -122,6 +132,7 @@ class LLMClient:
         observations: list[tuple[str, dict[str, Any], str]] | None = None,
         provider_id: str | None = None,
         on_delta: DeltaCallback | None = None,
+        output_limit: int | None = None,
     ) -> LLMResponse:
         config = self.resolve(provider_id)
         if config is None:
@@ -131,12 +142,20 @@ class LLMClient:
         config["session_id"] = run.id if run is not None else new_id("sess")
         style = config.get("api_style", "openai_chat")
         if style == "openai_responses":
-            return await self._responses(messages, tools, config, on_delta)
-        if style == "anthropic":
+            result = await self._responses(messages, tools, config, on_delta)
+        elif style == "anthropic":
+            config["output_limit"] = output_limit or ANTHROPIC_OUTPUT_LIMIT
             result = await self._anthropic(messages, tools, config)
             await self._emit(on_delta, result.content)
-            return result
-        return await self._chat(messages, tools, config, on_delta)
+        else:
+            result = await self._chat(messages, tools, config, on_delta)
+        if not result.prompt_tokens:
+            result.prompt_tokens, _ = estimate_request_tokens(messages, tools, style)
+        if not result.completion_tokens:
+            result.completion_tokens = estimate_tokens(result.content) + sum(
+                estimate_tokens(call.name) + estimate_tokens(call.arguments) for call in result.tool_calls
+            )
+        return result
 
     @staticmethod
     async def _emit(
@@ -366,17 +385,11 @@ class LLMClient:
                     arguments=args,
                 )
             )
-        prompt_tokens = int(
-            usage.get("prompt_tokens") or estimate_tokens(messages)
-        )
-        completion_tokens = int(
-            usage.get("completion_tokens") or estimate_tokens(content)
-        )
         return LLMResponse(
             content=content,
             tool_calls=tool_calls,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
         )
 
     def _chat_result(self, data: dict[str, Any]) -> LLMResponse:
@@ -681,10 +694,8 @@ class LLMClient:
         return LLMResponse(
             content=content,
             tool_calls=tool_calls,
-            prompt_tokens=int(usage.get("input_tokens") or estimate_tokens(messages)),
-            completion_tokens=int(
-                usage.get("output_tokens") or estimate_tokens(content)
-            ),
+            prompt_tokens=int(usage.get("input_tokens") or 0),
+            completion_tokens=int(usage.get("output_tokens") or 0),
         )
 
     async def _responses_once(
@@ -813,7 +824,7 @@ class LLMClient:
 
         payload: dict[str, Any] = {
             "model": config["model"] or self.settings.llm_model,
-            "max_tokens": 4096,
+            "max_tokens": config.get("output_limit", ANTHROPIC_OUTPUT_LIMIT),
             "messages": conversation,
         }
         if system_parts:

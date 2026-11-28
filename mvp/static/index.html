@@ -1610,7 +1610,8 @@ function renderHeader() {
   pill.className = "pill " + r.status;
   pill.innerHTML = `${statusDot(r.status)}<span>${statusLabel(r.status)}</span>`;
   const u = r.usage || {};
-  $("runUsage").textContent = `${u.steps || 0} 步 · ${(u.tokens || 0).toLocaleString()} tokens · $${(u.cost_usd || 0).toFixed(4)}`;
+  $("runUsage").textContent = `${u.steps || 0} 步 · ${(u.tokens || 0).toLocaleString()} tokens · 估算 $${(u.cost_usd || 0).toFixed(4)}`;
+  $("runUsage").title = "步数跨轮累计。Token 优先使用供应商用量，缺失时估算。金额按配置单价估算，供应商未限制的生成量也按估算预留。";
   $("runId").textContent = r.id;
   $("runLocation").textContent = runLocationText(r);
   const cluster = r.cluster || {};

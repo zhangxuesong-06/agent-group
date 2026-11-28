@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import time
 import re
 from collections import Counter
@@ -17,11 +19,12 @@ from .approvals import ApprovalManager
 from .bus import EventBus
 from .config import Settings
 from .devices import DeviceHub, RemoteWorkspace
-from .llm import LLMClient, LLMError, estimate_tokens
+from .llm import LLMClient, LLMError, estimate_request_tokens, estimate_tokens
 from .mcp import MCPManager
 from .models import (
     AgentSpec,
     Budget,
+    LLMResponse,
     PlanOutput,
     RunState,
     TaskState,
@@ -34,6 +37,9 @@ from .store import Store
 
 class BudgetExceeded(RuntimeError):
     pass
+
+
+logger = logging.getLogger(__name__)
 
 
 class _DeltaPump:
@@ -129,6 +135,7 @@ class Orchestrator:
         # agent step. Each entry is consumed once per target task.
         self._guidance: dict[str, list[dict[str, Any]]] = {}
         self._run_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._model_reservations: dict[str, dict[asyncio.Future[None], tuple[int, float]]] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -422,11 +429,6 @@ class Orchestrator:
         run.status = "running"
         run.error = ""
         run.cancelled = False
-        run.steps = 0
-        run.tokens = 0
-        run.prompt_tokens = 0
-        run.completion_tokens = 0
-        run.cost_usd = 0.0
         run.deadline_at = now() + run.budget.deadline_sec
         self.store.create_tasks(new_tasks)
         self.store.update_run(run)
@@ -502,12 +504,15 @@ class Orchestrator:
         )
         fallback = "收到，我先看一下当前进展。"
         try:
-            response = await self.llm.chat(
+            response = await self._budgeted_chat(
+                run_data["id"],
                 [{"role": "user", "content": prompt}],
                 self._expert_tool_schema(),
                 provider_id=provider_id,
                 on_delta=on_delta,
             )
+        except BudgetExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001 - lead failure is user-visible
             return {
                 "action": "reply",
@@ -809,7 +814,8 @@ class Orchestrator:
                 await queue.put(("delta", text))
 
         try:
-            response = await self.llm.chat(
+            response = await self._budgeted_chat(
+                run,
                 [{"role": "user", "content": prompt}],
                 provider_id=run.cluster.get("planner_id") or None,
                 on_delta=emit,
@@ -912,14 +918,15 @@ class Orchestrator:
         the whole run.
         """
         recovered: list[str] = []
-        for item in self.store.list_runs(limit=200):
-            if item.get("status") not in ("planning", "running", "cancelling"):
-                continue
-            run_id = item["id"]
+        for run_id in self.store.interrupted_run_ids():
             async with self._run_lock(run_id):
                 if self.is_active(run_id):
                     continue
-                run = self.store.load_run_state(run_id)
+                try:
+                    run = self.store.load_run_state(run_id)
+                except (TypeError, ValueError, KeyError, OverflowError):
+                    logger.warning("Skipping invalid run state during recovery: %s", run_id)
+                    continue
                 if run is None or run.status not in ("planning", "running", "cancelling"):
                     continue
                 if run.status == "cancelling":
@@ -1094,6 +1101,7 @@ class Orchestrator:
 
     async def _drive(self, run: RunState) -> None:
         async with self._run_lifecycle(run):
+            self._check_budget(run)
             await self.bus.publish(run.id, "run.status", {"status": "planning"})
             if run.cluster.get("single_model"):
                 # Single-model mode: no planner/DAG, one direct task.
@@ -1203,9 +1211,8 @@ class Orchestrator:
             planned = self._heuristic_plan(run.goal)
         else:
             planned = await self._llm_plan(
-                run.goal,
+                run,
                 run.cluster.get("planner_id") or None,
-                run=run,
             )
             if not planned:
                 planned = self._heuristic_plan(run.goal)
@@ -1233,9 +1240,8 @@ class Orchestrator:
 
     async def _llm_plan(
         self,
-        goal: str,
-        provider_id: str | None = None,
-        run: RunState | None = None,
+        run: RunState,
+        provider_id: str | None,
     ) -> list[Any]:
         capabilities = sorted({c for a in self.registry.all() for c in a.capabilities})
         prompt = (
@@ -1245,21 +1251,14 @@ class Orchestrator:
             "每个任务应能被单个 Agent 在 6 步内完成。\n"
             '只输出 JSON，不要解释：{"tasks":[{"title":"...","instruction":"...",'
             '"capability":"research","depends_on":[]}]}\n\n'
-            f"用户目标：{goal}"
+            f"用户目标：{run.goal}"
         )
-        pump = (
-            _DeltaPump(self.bus, run.id, None, "规划器", 0, "thinking")
-            if run is not None
-            else None
-        )
+        pump = _DeltaPump(self.bus, run.id, None, "规划器", 0, "thinking")
         try:
-            resp = await self.llm.chat(
-                [{"role": "user", "content": prompt}],
-                provider_id=provider_id,
-                on_delta=pump,
+            resp = await self._budgeted_chat(
+                run, [{"role": "user", "content": prompt}], provider_id=provider_id, on_delta=pump,
             )
-            if pump is not None:
-                await pump.flush()
+            await pump.flush()
             parsed = self._parse_plan(resp.content)
             return parsed
         except (LLMError, ValueError, json.JSONDecodeError):
@@ -1379,6 +1378,13 @@ class Orchestrator:
                 for t in run.tasks
                 if t.status == "pending" and all(dep in done_ids for dep in t.depends_on)
             ]
+            if ready and not running:
+                try:
+                    self._check_budget(run)
+                except BudgetExceeded as exc:
+                    run.error = str(exc)
+                    await self.bus.publish(run.id, "budget.exceeded", {"message": run.error})
+                    break
             load = Counter(t.assignee for t in running.values() if t.assignee)
             model_load = Counter(
                 t.model_id for t in running.values() if t.model_id
@@ -1467,7 +1473,7 @@ class Orchestrator:
         for task in run.tasks:
             if task.status == "pending":
                 task.status = "skipped"
-                task.error = "上游任务失败或运行已终止"
+                task.error = run.error or "上游任务失败或运行已终止"
                 self.store.update_task(task)
 
     # ------------------------------------------------------------------
@@ -1490,14 +1496,14 @@ class Orchestrator:
         self.store.update_task(task)
         pump = _DeltaPump(self.bus, run.id, task.id, "单模型", 1, "result")
         try:
+            self._check_budget(run)
             await self.bus.publish(
                 run.id, "task.started",
                 {"title": task.title, "agent": "单模型", "model": task.model_name},
                 task.id,
             )
-            self._check_stopping(run)
-            self._check_budget(run)
-            response = await self.llm.chat(
+            response = await self._budgeted_chat(
+                run,
                 [
                     {
                         "role": "system",
@@ -1510,7 +1516,6 @@ class Orchestrator:
                 ],
                 None,
                 task=task,
-                run=run,
                 agent=None,
                 step=0,
                 provider_id=provider_id,
@@ -1518,9 +1523,6 @@ class Orchestrator:
             )
             await pump.flush()
             self._check_stopping(run)
-            self._account(
-                run, task, response.prompt_tokens, response.completion_tokens
-            )
             task.result = response.content.strip() or "（模型未返回内容）"
             task.status = "done"
             task.finished_at = now()
@@ -1635,7 +1637,6 @@ class Orchestrator:
             task.status = "failed"
             task.error = str(exc)
             task.finished_at = now()
-            run.error = str(exc)
             await self.bus.publish(run.id, "task.failed", {"error": str(exc)}, task.id)
         except Exception as exc:  # noqa: BLE001 - task boundary
             task.status = "failed"
@@ -1701,7 +1702,6 @@ class Orchestrator:
 
         for step in range(start_step, max_steps):
             self._check_stopping(run)
-            self._check_budget(run)
 
             notes = self._take_guidance(run.id, task.id)
             if notes:
@@ -1737,11 +1737,11 @@ class Orchestrator:
             pump = _DeltaPump(
                 self.bus, run.id, task.id, agent.name, step + 1, "thinking"
             )
-            response = await self.llm.chat(
+            response = await self._budgeted_chat(
+                run,
                 context_messages,
                 tool_schemas or None,
                 task=task,
-                run=run,
                 agent=agent,
                 step=step,
                 observations=observations,
@@ -1750,7 +1750,6 @@ class Orchestrator:
             )
             await pump.flush()
             self._check_stopping(run)
-            self._account(run, task, response.prompt_tokens, response.completion_tokens)
             await self.bus.publish(
                 run.id,
                 "agent.step",
@@ -1784,7 +1783,7 @@ class Orchestrator:
                 )
                 for call in response.tool_calls:
                     self._check_stopping(run)
-                    self._check_budget(run)
+                    self._check_deadline(run)
                     operation_id = new_id("op")
                     receipt: dict[str, Any] = {}
                     await self.bus.publish(
@@ -1882,7 +1881,6 @@ class Orchestrator:
         # wasting the whole task when the model keeps calling tools until the
         # step limit.
         self._check_stopping(run)
-        self._check_budget(run)
         messages.append(
             {
                 "role": "user",
@@ -1893,18 +1891,17 @@ class Orchestrator:
             }
         )
         context_messages, _ = self._context_messages(messages)
-        response = await self.llm.chat(
+        response = await self._budgeted_chat(
+            run,
             context_messages,
             None,
             task=task,
-            run=run,
             agent=agent,
             step=max_steps,
             observations=observations,
             provider_id=provider_id,
         )
         self._check_stopping(run)
-        self._account(run, task, response.prompt_tokens, response.completion_tokens)
         await self.bus.publish(
             run.id,
             "agent.step",
@@ -1952,7 +1949,12 @@ class Orchestrator:
     # Budget / usage / summary
     # ------------------------------------------------------------------
 
-    def _check_budget(self, run: RunState) -> None:
+    @staticmethod
+    def _check_deadline(run: RunState) -> None:
+        if time.time() >= run.deadline_at:
+            raise BudgetExceeded("超过运行截止时间")
+
+    def _check_budget(self, run: RunState, *, check_deadline: bool = True) -> None:
         budget = run.budget
         if run.steps >= budget.max_steps:
             raise BudgetExceeded(f"超过步数预算（{budget.max_steps}，已用 {run.steps}）")
@@ -1962,22 +1964,112 @@ class Orchestrator:
             )
         if run.cost_usd >= budget.max_usd:
             raise BudgetExceeded(f"超过金额预算（${budget.max_usd:.2f}）")
-        if time.time() > run.deadline_at:
-            raise BudgetExceeded("超过运行截止时间")
+        if check_deadline:
+            self._check_deadline(run)
 
-    def _account(self, run: RunState, task: TaskState, prompt_tokens: int, completion_tokens: int) -> None:
+    def _model_cost(self, prompt_tokens: int, completion_tokens: int, *, is_mock: bool) -> float:
+        if is_mock:
+            return 0.0
+        return (
+            prompt_tokens * self.settings.price_in_per_m
+            + completion_tokens * self.settings.price_out_per_m
+        ) / 1_000_000
+
+    async def _budgeted_chat(
+        self,
+        run: RunState | str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        task: TaskState | None = None,
+        provider_id: str | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        run_id = run if isinstance(run, str) else run.id
+
+        def current_run() -> RunState:
+            if isinstance(run, RunState):
+                return run
+            current = self._runs.get(run_id) or self.store.load_run_state(run_id)
+            if current is None:
+                raise ValueError("运行不存在")
+            return current
+
+        provider = self.llm.resolve(provider_id)
+        is_mock = provider is None
+        api_style = (provider or {}).get("api_style", "")
+        prompt, desired_completion = estimate_request_tokens(messages, tools, api_style)
+        prompt_cost = self._model_cost(prompt, 0, is_mock=is_mock)
+        output_rate = self._model_cost(0, 1, is_mock=is_mock)
+        settled = asyncio.get_running_loop().create_future()
+        while True:
+            current = current_run()
+            active = current.status in ("planning", "running", "cancelling")
+            if isinstance(run, RunState):
+                self._check_stopping(current)
+            elif active and (current.cancelled or current.shutting_down or current.status == "cancelling"):
+                raise BudgetExceeded("运行正在停止，请稍后再发送")
+            self._check_budget(current, check_deadline=active)
+            budget = current.budget
+            completion = min(desired_completion, budget.max_tokens - current.tokens - prompt)
+            if completion < 1:
+                raise BudgetExceeded(f"剩余 Token 预算不足以发起请求（估算输入 {prompt:,}）")
+            cost_left = budget.max_usd - current.cost_usd - prompt_cost
+            if cost_left < output_rate:
+                raise BudgetExceeded(f"剩余金额预算不足以发起请求（估算输入 ${prompt_cost:.6f}）")
+            if output_rate and cost_left < completion * output_rate:
+                completion = math.floor(cost_left / output_rate)
+            tokens = prompt + completion
+            cost = self._model_cost(prompt, completion, is_mock=is_mock)
+            reservations = self._model_reservations.get(run_id, {})
+            reserved_tokens = sum(item[0] for item in reservations.values())
+            reserved_cost = sum(item[1] for item in reservations.values())
+            cost_available = budget.max_usd - current.cost_usd - reserved_cost
+            if (
+                current.steps + len(reservations) < budget.max_steps
+                and current.tokens + tokens + reserved_tokens <= budget.max_tokens
+                and (cost <= cost_available or math.isclose(cost, cost_available, rel_tol=1e-12))
+            ):
+                self._model_reservations.setdefault(run_id, {})[settled] = (tokens, cost)
+                break
+            if not reservations:
+                raise BudgetExceeded("剩余金额预算不足以发起请求")
+            done, _ = await asyncio.wait(
+                reservations.keys(), return_when=asyncio.FIRST_COMPLETED,
+                timeout=max(0, current.deadline_at - now()) if active else None,
+            )
+            if not done:
+                raise BudgetExceeded("超过运行截止时间")
+
+        try:
+            if task is not None:
+                kwargs.update(task=task, run=current)
+            if api_style == "anthropic":
+                kwargs["output_limit"] = completion
+            response = await self.llm.chat(messages, tools, provider_id=provider_id, **kwargs)
+            self._account(current_run(), task, response, is_mock=is_mock)
+            return response
+        finally:
+            reservations = self._model_reservations[run_id]
+            reservations.pop(settled)
+            if not reservations:
+                self._model_reservations.pop(run_id)
+            settled.set_result(None)
+
+    def _account(
+        self, run: RunState, task: TaskState | None, response: LLMResponse, *, is_mock: bool,
+    ) -> None:
+        prompt_tokens, completion_tokens = response.prompt_tokens, response.completion_tokens
         total = prompt_tokens + completion_tokens
         run.steps += 1
         run.prompt_tokens += prompt_tokens
         run.completion_tokens += completion_tokens
         run.tokens += total
-        task.steps += 1
-        task.tokens += total
-        if not self.llm.is_mock:
-            run.cost_usd += (
-                prompt_tokens / 1_000_000 * self.settings.price_in_per_m
-                + completion_tokens / 1_000_000 * self.settings.price_out_per_m
-            )
+        if task is not None:
+            task.steps += 1
+            task.tokens += total
+        run.cost_usd += self._model_cost(prompt_tokens, completion_tokens, is_mock=is_mock)
+        self.store.record_model_usage(run, task)
 
     @staticmethod
     def _usage(run: RunState) -> dict[str, Any]:
@@ -2160,15 +2252,15 @@ class Orchestrator:
             self.bus, run.id, None, "汇总 Agent", 0, "result"
         )
         try:
-            resp = await self.llm.chat(
+            resp = await self._budgeted_chat(
+                run,
                 [{"role": "user", "content": prompt}],
                 provider_id=run.cluster.get("planner_id") or None,
                 on_delta=pump,
             )
             await pump.flush()
-            self._account(run, run.tasks[-1], resp.prompt_tokens, resp.completion_tokens)
             return resp.content.strip() or material
-        except LLMError:
+        except (LLMError, BudgetExceeded):
             return material
 
     @staticmethod
