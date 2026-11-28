@@ -18,7 +18,7 @@ from .agents import AgentRegistry
 from .approvals import ApprovalManager
 from .bus import EventBus
 from .config import Settings
-from .devices import DeviceHub, RemoteWorkspace
+from .devices import REMOTE_MUTATIONS, DeviceHub, RemoteWorkspace
 from .llm import LLMClient, LLMError, estimate_request_tokens, estimate_tokens
 from .mcp import MCPManager
 from .models import (
@@ -28,6 +28,7 @@ from .models import (
     PlanOutput,
     RunState,
     TaskState,
+    ToolCall,
     new_id,
     now,
 )
@@ -1656,12 +1657,14 @@ class Orchestrator:
         upstream = self._upstream_summary(run, task)
         saved = task.checkpoint or {}
         boundary = self._checkpoint_prefix(saved.get("messages"), saved.get("next_step"))
+        pending_batch = saved.get("pending_batch")
         if boundary is not None:
             end, observations, nudged = boundary
             messages = saved["messages"][:end]
             start_step = saved["next_step"]
         else:
-            self._clear_checkpoint(task)
+            if pending_batch is None:
+                self._clear_checkpoint(task)
             messages = [
                 {
                     "role": "system",
@@ -1699,6 +1702,12 @@ class Orchestrator:
             tool_schemas += self.mcp.schemas()
         max_steps = min(agent.max_steps, self.settings.max_steps_per_task)
         compacted_notified = False
+
+        if pending_batch is not None:
+            messages, calls = self._restore_pending_batch(saved, start_step)
+            await self._complete_tool_batch(run, task, ctx, messages, observations, calls, pending_batch)
+            start_step += 1
+            self._save_checkpoint(task, messages, observations, nudged, start_step)
 
         for step in range(start_step, max_steps):
             self._check_stopping(run)
@@ -1781,68 +1790,10 @@ class Orchestrator:
                         ],
                     }
                 )
-                for call in response.tool_calls:
-                    self._check_stopping(run)
-                    self._check_deadline(run)
-                    operation_id = new_id("op")
-                    receipt: dict[str, Any] = {}
-                    await self.bus.publish(
-                        run.id,
-                        "tool.called",
-                        {"tool": call.name, "args": call.arguments, "operation_id": operation_id},
-                        task.id,
-                    )
-                    try:
-                        approved = True
-                        if (
-                            self.approvals is not None
-                            and self.settings.command_approval
-                            and call.name == "run_command"
-                        ):
-                            approved = await self.approvals.request(
-                                run.id,
-                                task.id,
-                                call.name,
-                                call.arguments,
-                            )
-                        self._check_stopping(run)
-                        if not approved:
-                            result = json.dumps(
-                                {
-                                    "error": "用户未批准该命令，已跳过执行。"
-                                    "请调整方案，或向用户说明需要手动执行。"
-                                },
-                                ensure_ascii=False,
-                            )
-                            await self.bus.publish(
-                                run.id,
-                                "tool.rejected",
-                                {"tool": call.name, "args": call.arguments, "operation_id": operation_id},
-                                task.id,
-                            )
-                        else:
-                            result = await tool_registry.call(
-                                call.name, call.arguments, ctx, receipt=receipt,
-                            )
-                    except Exception as exc:  # noqa: BLE001 - tool errors are data
-                        result = json.dumps(
-                            {"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False
-                        )
-                    observations.append((call.name, call.arguments, result))
-                    messages.append(
-                        {"role": "tool", "tool_call_id": call.id, "content": result}
-                    )
-                    await self.bus.publish(
-                        run.id,
-                        "tool.result",
-                        {
-                            "tool": call.name,
-                            "operation_id": operation_id,
-                            "result": result[:1500],
-                            **({"receipt": receipt} if receipt else {}),
-                        },
-                        task.id,
-                    )
+                pending_batch = self._prepare_tool_batch(run, task, ctx, messages, response.tool_calls, step)
+                await self._complete_tool_batch(
+                    run, task, ctx, messages, observations, response.tool_calls, pending_batch,
+                )
                 self._save_checkpoint(
                     task, messages, observations, nudged, step + 1
                 )
@@ -1926,6 +1877,167 @@ class Orchestrator:
             )
         task.result = content
         self._clear_checkpoint(task)
+
+    def _prepare_tool_batch(
+        self, run: RunState, task: TaskState, ctx: dict[str, Any],
+        messages: list[dict[str, Any]], calls: list[ToolCall], step: int,
+    ) -> dict[str, Any] | None:
+        remote = ctx.get("remote")
+        if not any(self._needs_operation_record(call, remote) for call in calls):
+            return None
+        entries = []
+        for call in calls:
+            entry = {"id": new_id("op"), "status": "pending"}
+            if call.name in REMOTE_MUTATIONS or call.name == "save_artifact" or call.name.startswith("mcp__"):
+                entry["guarded"] = True
+            if remote is not None and call.name in REMOTE_MUTATIONS:
+                entry["device_id"] = remote.device_id
+                entry["binding"] = remote.operation_key(call.name, call.arguments, entry["id"], run.id, task.id)
+            entries.append(entry)
+        batch = {"calls": entries}
+        task.checkpoint = {"messages": deepcopy(messages), "next_step": step, "pending_batch": batch}
+        self.store.update_task(task)
+        return batch
+
+    @staticmethod
+    def _needs_operation_record(call: ToolCall, remote: RemoteWorkspace | None) -> bool:
+        return call.name.startswith("mcp__") or (remote is not None and call.name in REMOTE_MUTATIONS)
+
+    def _restore_pending_batch(self, saved: dict[str, Any], step: int) -> tuple[list[dict[str, Any]], list[ToolCall]]:
+        try:
+            messages = list(saved["messages"])
+            entries = saved["pending_batch"]["calls"]
+            raw_calls = messages[-1]["tool_calls"]
+            if not raw_calls or len(entries) != len(raw_calls) or saved["next_step"] != step:
+                raise ValueError("批次不完整")
+            placeholders = [
+                {"role": "tool", "tool_call_id": raw["id"], "content": ""} for raw in raw_calls
+            ]
+            boundary = self._checkpoint_prefix(messages + placeholders, step + 1)
+            if boundary is None or boundary[0] != len(messages) + len(entries):
+                raise ValueError("批次消息无效")
+            for entry in entries:
+                if not entry["id"] or entry["status"] not in ("pending", "dispatched", "confirmed", "unknown"):
+                    raise ValueError("操作状态无效")
+            calls = [ToolCall(raw["id"], name, args) for raw, (name, args, _) in zip(raw_calls, boundary[1][-len(entries):])]
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            raise RuntimeError("待核对的工具批次损坏，请人工核对后再开始新运行") from exc
+        return messages, calls
+
+    async def _complete_tool_batch(
+        self, run: RunState, task: TaskState, ctx: dict[str, Any],
+        messages: list[dict[str, Any]], observations: list[tuple[str, dict[str, Any], str]],
+        calls: list[ToolCall], batch: dict[str, Any] | None,
+    ) -> None:
+        for index, call in enumerate(calls):
+            self._check_stopping(run)
+            self._check_deadline(run)
+            entry = batch["calls"][index] if batch is not None else None
+            operation_id = entry["id"] if entry is not None else new_id("op")
+            event = {"tool": call.name, "args": call.arguments, "operation_id": operation_id}
+            receipt: dict[str, Any] = {}
+            if entry is None or entry["status"] == "pending":
+                await self.bus.publish(run.id, "tool.called", event, task.id)
+            if entry is not None and entry["status"] == "confirmed":
+                result, receipt = entry["result"], entry["receipt"]
+            elif entry is not None and entry.get("guarded"):
+                result = await self._recorded_tool_result(run, task, ctx, call, entry, receipt)
+            else:
+                try:
+                    result = await self._invoke_tool(run, task, ctx, call, operation_id, receipt)
+                except Exception as exc:  # noqa: BLE001 - tool errors are data
+                    result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+            if entry is not None and entry["status"] != "confirmed":
+                entry.update(status="confirmed", result=result, receipt=receipt)
+                self.store.update_task(task)
+            observations.append((call.name, call.arguments, result))
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            await self.bus.publish(
+                run.id, "tool.result", {
+                    "tool": call.name, "operation_id": operation_id, "result": result[:1500],
+                    **({"receipt": receipt} if receipt else {}),
+                }, task.id,
+            )
+
+    async def _recorded_tool_result(
+        self, run: RunState, task: TaskState, ctx: dict[str, Any], call: ToolCall,
+        entry: dict[str, Any], receipt: dict[str, Any],
+    ) -> str:
+        remote = ctx.get("remote")
+        operation = entry.get("binding")
+        if operation is not None and (
+            remote is None or entry.get("device_id") != remote.device_id
+            or operation != remote.operation_key(call.name, call.arguments, entry["id"], run.id, task.id)
+        ):
+            raise RuntimeError(f"操作 {entry['id']} 的目标或参数已变更，请人工核对")
+
+        def dispatch() -> None:
+            self._check_stopping(run)
+            self._check_deadline(run)
+            entry["status"] = "dispatched"
+            entry["recoverable"] = bool(operation and remote.hub.supports_receipts(remote.device_id))
+            self.store.update_task(task)
+
+        detail = ""
+        try:
+            if entry["status"] == "pending":
+                return await self._invoke_tool(
+                    run, task, ctx, call, entry["id"], receipt, operation=operation, on_dispatch=dispatch,
+                )
+            if entry.get("recoverable") and remote is not None and operation is not None:
+                reply = await remote.lookup_receipt(operation)
+                if (
+                    isinstance(reply, dict) and reply.get("status") == "confirmed"
+                    and isinstance(reply.get("result"), dict)
+                ):
+                    self._check_stopping(run)
+                    result = json.dumps(reply["result"], ensure_ascii=False)
+                    return tool_registry.format_result(call.name, result, ctx, receipt)
+            else:
+                detail = "当前工具或 Worker 无法查询持久化回执"
+        except asyncio.CancelledError:
+            if entry["status"] != "pending":
+                entry["status"] = "unknown"
+                self.store.update_task(task)
+            raise
+        except Exception as exc:  # noqa: BLE001 - ambiguous transport or tool error
+            if entry["status"] == "pending":
+                raise
+            detail = str(exc)
+        entry["status"] = "unknown"
+        self.store.update_task(task)
+        error = f"远程或外部操作 {entry['id']} 结果未知，请人工核对设备或外部系统。"
+        if detail:
+            error += f" {detail}"
+        await self.bus.publish(
+            run.id, "tool.unknown", {"tool": call.name, "operation_id": entry["id"], "error": error}, task.id,
+        )
+        raise RuntimeError(error)
+
+    async def _invoke_tool(
+        self, run: RunState, task: TaskState, ctx: dict[str, Any], call: ToolCall,
+        operation_id: str, receipt: dict[str, Any], *,
+        operation: dict[str, str] | None = None, on_dispatch: Callable[[], None] | None = None,
+    ) -> str:
+        approved = True
+        if self.approvals is not None and self.settings.command_approval and call.name == "run_command":
+            approved = await self.approvals.request(run.id, task.id, call.name, call.arguments)
+        self._check_stopping(run)
+        if not approved:
+            await self.bus.publish(
+                run.id, "tool.rejected",
+                {"tool": call.name, "args": call.arguments, "operation_id": operation_id}, task.id,
+            )
+            return json.dumps({
+                "error": "用户未批准该命令，已跳过执行。请调整方案，或向用户说明需要手动执行。",
+            }, ensure_ascii=False)
+        if operation is not None:
+            return await tool_registry.call(
+                call.name, call.arguments, ctx, receipt=receipt, operation=operation, on_dispatch=on_dispatch,
+            )
+        if on_dispatch is not None:
+            on_dispatch()
+        return await tool_registry.call(call.name, call.arguments, ctx, receipt=receipt)
 
     @staticmethod
     def _looks_like_plan(text: str) -> bool:

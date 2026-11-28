@@ -286,11 +286,15 @@ async function runTest() {
   const toolStream = streams.at(-1);
   toolStream.message("rerun-A", "tool.result", {tool: "write_file", operation_id: "op-history", result: "历史回执",
     receipt: {...runs[1].cluster.location, path: "cluster-check.txt"}});
+  toolStream.message("rerun-A", "tool.unknown", {tool: "write_file", operation_id: "op-unknown-history"});
   toolStream.send("live");
   toolStream.message("rerun-A", "tool.result", {tool: "run_command", operation_id: "op-live", result: "实时回执",
     receipt: {...runs[1].cluster.location, path: ".", exit_code: 0, changes_verified: false}});
   check("历史与实时工具日志显示实际执行位置及操作 ID", log().includes("op-history") &&
     log().includes("cluster-check.txt") && log().includes("op-live") && log().includes("退出码 0"));
+  toolStream.message("rerun-A", "tool.unknown", {tool: "write_file", operation_id: "op-unknown-live"});
+  check("历史和实时日志都标注需要人工核对的操作", log().includes("op-unknown-history 结果未知") &&
+    log().includes("op-unknown-live 结果未知"));
   runs.find(run => run.id === "phone").status = "succeeded";
   await item("phone").onclick();
   await win.loadArtifacts();

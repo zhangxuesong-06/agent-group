@@ -1036,6 +1036,14 @@ def schemas(names: list[str]) -> list[dict[str, Any]]:
     ]
 
 
+def format_result(
+    name: str, result: str, ctx: dict[str, Any], receipt: dict[str, Any] | None,
+) -> str:
+    if receipt is not None:
+        _add_receipt(name, result, ctx, receipt)
+    return result if len(result) <= 8000 else result[:8000] + "\n...[截断]"
+
+
 def _add_receipt(
     name: str, result: str, ctx: dict[str, Any], receipt: dict[str, Any]
 ) -> None:
@@ -1073,6 +1081,8 @@ def _add_receipt(
 async def call(
     name: str, args: dict[str, Any], ctx: dict[str, Any], *,
     receipt: dict[str, Any] | None = None,
+    operation: dict[str, str] | None = None,
+    on_dispatch: Any = None,
 ) -> str:
     if name.startswith("mcp__"):
         manager = ctx.get("mcp")
@@ -1093,7 +1103,10 @@ async def call(
             if not ctx["settings"].shell_enabled:
                 raise ValueError("命令执行已禁用（ENABLE_SHELL=0）")
             _check_command(str(args.get("command") or ""))
-        result = await remote.call(name, args)
+        if operation is None:
+            result = await remote.call(name, args)
+        else:
+            result = await remote.call(name, args, operation=operation, on_dispatch=on_dispatch)
     else:
         tool = TOOLS.get(name)
         if tool is None:
@@ -1103,11 +1116,7 @@ async def call(
             if workspace and workspace != str(ctx["settings"].workspace_dir):
                 raise ValueError("服务器工作区已变更，原运行无法在新工作区继续执行工具")
         result = await tool.handler(args, ctx)
-    if receipt is not None:
-        _add_receipt(name, result, ctx, receipt)
-    if len(result) > 8000:
-        result = result[:8000] + "\n...[截断]"
-    return result
+    return format_result(name, result, ctx, receipt)
 
 
 def build_context(

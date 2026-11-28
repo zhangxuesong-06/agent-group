@@ -77,6 +77,8 @@ python -m venv .venv
 
 worker 断开后会自动重连；按 `Ctrl+C` 停止。
 
+新版 Worker 把远程文件写入、编辑和命令的回执保存在本机 `~/.ai-cluster/worker-receipts.db`。直接启动 `mvp/worker/agent.py` 时可用 `--receipt-db` 指定存放位置。断线后，重试会先查询原操作的回执。若运行日志显示「结果未知」，请核对设备上的文件或命令结果。旧版 Worker 仍可连接，设备列表会提示断线后的写入需要人工核对。
+
 ### 在网页里配置模型（推荐）
 
 左下角点击「⚙ 设置 → 模型列表」：

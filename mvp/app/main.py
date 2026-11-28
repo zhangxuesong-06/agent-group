@@ -770,7 +770,10 @@ async def list_devices() -> dict:
     online = device_hub.online_ids()
     devices = []
     for device in store.list_devices():
-        devices.append({**device, "online": device["id"] in online})
+        devices.append({
+            **device, "online": device["id"] in online,
+            "operation_receipts": device_hub.supports_receipts(device["id"]),
+        })
     return {"devices": devices}
 
 
@@ -950,10 +953,10 @@ async def worker_socket(websocket: WebSocket, token: str = Query(default="")) ->
             workspaces=workspaces,
             last_seen=time.time(),
         )
-        await device_hub.attach(device_id, websocket)
         await websocket.send_json(
             {"type": "welcome", "device_id": device_id, "name": name}
         )
+        await device_hub.attach(device_id, websocket, capabilities=hello.get("capabilities"))
         while True:
             try:
                 message = await websocket.receive_json()
@@ -965,7 +968,7 @@ async def worker_socket(websocket: WebSocket, token: str = Query(default="")) ->
                 continue
             kind = message.get("type")
             if kind == "result":
-                device_hub.resolve(device_id, message)
+                device_hub.resolve(device_id, message, websocket)
             elif kind in ("heartbeat", "ping"):
                 store.update_device(device_id, last_seen=time.time())
                 await websocket.send_json({"type": "pong"})

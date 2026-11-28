@@ -138,3 +138,16 @@ def test_worker_heartbeat_marks_device_online(client, paired_device):
         assert ws.receive_json()["type"] == "pong"
         assert client.get("/api/devices").json()["devices"][0]["online"] is True
     assert main.store.get_device(device["id"])["last_seen"] >= before
+
+
+@pytest.mark.parametrize("capabilities", [[], ["operation_receipts_v1"]])
+def test_connected_worker_reports_receipt_support(client, paired_device, capabilities):
+    _, token = paired_device
+    login(client)
+    with client.websocket_connect(f"/api/worker/ws?token={token}") as ws:
+        ws.send_json({"type": "hello", "workspaces": ["C:/work"], "capabilities": capabilities})
+        assert ws.receive_json()["type"] == "welcome"
+        ws.send_json({"type": "heartbeat"})
+        assert ws.receive_json()["type"] == "pong"
+        device = client.get("/api/devices").json()["devices"][0]
+        assert device["online"] and device["operation_receipts"] == bool(capabilities)

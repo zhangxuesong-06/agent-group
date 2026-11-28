@@ -2404,7 +2404,7 @@ function openStream(runId, after) {
 
 function logHistoricalEvent(e) {
   const p = e.payload || {};
-  if (e.type === "tool.called" || e.type === "tool.result") {
+  if (e.type === "tool.called" || e.type === "tool.result" || e.type === "tool.unknown") {
     logToolEvent(e.type, p);
     return;
   }
@@ -2431,6 +2431,10 @@ function logHistoricalEvent(e) {
 }
 
 function logToolEvent(type, payload) {
+  if (type === "tool.unknown") {
+    appendLog("err", "核对", payload.error || `操作 ${payload.operation_id || ""} 结果未知`);
+    return;
+  }
   const label = [payload.tool, payload.operation_id].filter(Boolean).join(" · ");
   if (type === "tool.called") {
     appendLog("tool", "TOOL", `${label} · 请求 ${JSON.stringify(payload.args || {}).slice(0, 160)}`);
@@ -2536,6 +2540,7 @@ function handleEvent(e) {
       break;
     case "tool.called":
     case "tool.result":
+    case "tool.unknown":
       logToolEvent(e.type, p);
       break;
     case "tool.approval_required":
@@ -3432,6 +3437,7 @@ function renderDeviceList() {
           <div class="mcp-name">
             <b>${esc(device.name)}</b>
             <span class="mcp-badge ${device.online ? "on" : "off"}">${device.online ? "在线" : "离线"}</span>
+            ${device.online && device.operation_receipts === false ? `<span class="mcp-badge">断线后需人工确认写入</span>` : ""}
             ${device.platform ? `<span class="mcp-badge">${esc(device.platform)}</span>` : ""}
           </div>
           <div class="mcp-meta">${(device.workspaces || []).length ? (device.workspaces || []).map((root) => esc(root)).join("<br>") : "尚未上报工作区"}</div>

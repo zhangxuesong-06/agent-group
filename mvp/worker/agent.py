@@ -7,9 +7,11 @@ import json
 import os
 import platform
 import socket
+import sqlite3
 import sys
 import time
 from pathlib import Path
+from contextlib import closing
 from typing import Any
 
 import websockets
@@ -17,6 +19,7 @@ import websockets
 MAX_FILE_BYTES = 200_000
 MAX_WRITE_BYTES = 1_000_000
 MAX_OUTPUT = 200_000
+OPERATION_RECEIPTS = "operation_receipts_v1"
 
 # This worker is also distributed standalone; keep its policy in sync with app.tools.
 _SECRET_ENV_NAMES = {
@@ -58,9 +61,23 @@ class WorkspaceError(ValueError):
 
 
 class Worker:
-    def __init__(self, roots: list[Path], *, allow_shell: bool = True) -> None:
+    def __init__(
+        self, roots: list[Path], *, allow_shell: bool = True, journal_path: Path | None = None,
+    ) -> None:
         self.roots = [root.expanduser().resolve() for root in roots]
         self.allow_shell = allow_shell
+        self.journal_path = journal_path.expanduser().resolve() if journal_path is not None else None
+        if self.journal_path is not None:
+            self.journal_path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.journal_path)) as db, db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS receipts (device TEXT, id TEXT, binding TEXT NOT NULL,"
+                    " result TEXT, PRIMARY KEY (device, id))"
+                )
+
+    @property
+    def capabilities(self) -> list[str]:
+        return [OPERATION_RECEIPTS] if self.journal_path is not None else []
 
     def resolve(self, workspace: str, relative: str) -> tuple[Path, Path]:
         try:
@@ -78,6 +95,10 @@ class Worker:
         )
         if target != root and root not in target.parents:
             raise WorkspaceError("路径超出工作区")
+        if self.journal_path is not None and target.parent == self.journal_path.parent and (
+            target.name == self.journal_path.name or target.name.startswith(self.journal_path.name + "-")
+        ):
+            raise WorkspaceError("操作回执数据库不属于工作区文件")
         return root, target
 
     def relative(self, root: Path, target: Path) -> str:
@@ -99,6 +120,60 @@ class Worker:
         if op == "shell.run":
             return await self.run_command(workspace, args)
         raise WorkspaceError(f"未知操作: {op}")
+
+    async def handle_call(self, device_id: str, message: dict[str, Any]) -> dict[str, Any]:
+        reply = {"type": "result", "id": message.get("id")}
+        operation = message.get("operation")
+        if operation is not None:
+            reply["operation"] = operation
+        try:
+            op = str(message.get("op") or "")
+            args = dict(message.get("args") or {})
+            if operation is None:
+                if op == "operation.status":
+                    raise WorkspaceError("缺少操作标识")
+                result = await self.handle(op, args)
+            else:
+                result = await self._recorded_call(device_id, op, args, operation)
+            return {**reply, "ok": True, "result": result}
+        except Exception as exc:  # noqa: BLE001 - report the tool boundary failure to the controller
+            return {**reply, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    async def _recorded_call(self, device_id: str, op: str, args: dict[str, Any], operation: Any) -> Any:
+        if self.journal_path is None:
+            raise WorkspaceError("此 Worker 未启用操作回执")
+        if not isinstance(operation, dict) or set(operation) != {"id", "run_id", "task_id", "digest"} or not all(
+            isinstance(value, str) and 0 < len(value) <= 100 for value in operation.values()
+        ):
+            raise WorkspaceError("无效的操作标识")
+        lookup = op == "operation.status"
+        if not lookup:
+            if op not in ("fs.write", "fs.edit", "shell.run"):
+                raise WorkspaceError("此操作不支持持久化回执")
+            request = json.dumps([op, args], sort_keys=True, ensure_ascii=False)
+            if hashlib.sha256(request.encode("utf-8")).hexdigest() != operation["digest"]:
+                raise WorkspaceError("操作参数与标识不匹配")
+
+        key = (device_id, operation["id"])
+        binding = json.dumps(operation, sort_keys=True)
+        with closing(sqlite3.connect(self.journal_path)) as db, db:
+            inserted = False
+            if not lookup:
+                inserted = bool(db.execute(
+                    "INSERT OR IGNORE INTO receipts(device, id, binding) VALUES (?, ?, ?)", (*key, binding),
+                ).rowcount)
+            entry = db.execute("SELECT binding, result FROM receipts WHERE device=? AND id=?", key).fetchone()
+        if not inserted:
+            if entry is None or entry[0] != binding or entry[1] is None:
+                if lookup:
+                    return {"status": "unknown"}
+                raise WorkspaceError("操作结果未知或标识冲突")
+            result = json.loads(entry[1])
+        else:
+            result = await self.handle(op, args)
+            with closing(sqlite3.connect(self.journal_path)) as db, db:
+                db.execute("UPDATE receipts SET result=? WHERE device=? AND id=?", (json.dumps(result), *key))
+        return {"status": "confirmed", "result": result} if lookup else result
 
     def list_files(self, workspace: str, args: dict[str, Any]) -> dict[str, Any]:
         root, target = self.resolve(workspace, str(args.get("path") or "."))
@@ -320,6 +395,7 @@ async def run_session(uri: str, token: str, worker: Worker, name: str) -> None:
                     "name": name,
                     "platform": f"{platform.system()} {platform.release()}",
                     "workspaces": [str(root) for root in worker.roots],
+                    "capabilities": worker.capabilities,
                 },
                 ensure_ascii=False,
             )
@@ -335,32 +411,10 @@ async def run_session(uri: str, token: str, worker: Worker, name: str) -> None:
                     message = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if message.get("type") != "call":
+                if not isinstance(message, dict) or message.get("type") != "call":
                     continue
-                call_id = message.get("id")
-                try:
-                    result = await worker.handle(
-                        str(message.get("op") or ""),
-                        dict(message.get("args") or {}),
-                    )
-                    await websocket.send(
-                        json.dumps(
-                            {"type": "result", "id": call_id, "ok": True, "result": result},
-                            ensure_ascii=False,
-                        )
-                    )
-                except Exception as exc:  # noqa: BLE001 - return to server
-                    await websocket.send(
-                        json.dumps(
-                            {
-                                "type": "result",
-                                "id": call_id,
-                                "ok": False,
-                                "error": f"{type(exc).__name__}: {exc}",
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
+                reply = await worker.handle_call(str(welcome["device_id"]), message)
+                await websocket.send(json.dumps(reply, ensure_ascii=False))
         finally:
             hb.cancel()
 
@@ -369,7 +423,7 @@ async def main_async(args: argparse.Namespace) -> None:
     roots = [Path(item) for item in args.workspace]
     if not roots:
         roots = [Path.cwd()]
-    worker = Worker(roots, allow_shell=not args.no_shell)
+    worker = Worker(roots, allow_shell=not args.no_shell, journal_path=args.receipt_db)
     name = args.name or socket.gethostname()
     base = args.server.rstrip("/")
     if base.startswith("https://"):
@@ -408,6 +462,10 @@ def main() -> None:
         help="authorized workspace root (repeatable; default: current directory)",
     )
     parser.add_argument("--no-shell", action="store_true", help="disable commands")
+    parser.add_argument(
+        "--receipt-db", type=Path, default=Path.home() / ".ai-cluster" / "worker-receipts.db",
+        help="local SQLite file for operation receipts",
+    )
     args = parser.parse_args()
     if not args.token:
         parser.error("--token or CLUSTER_WORKER_TOKEN is required")
