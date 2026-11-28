@@ -71,6 +71,23 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, seq);
 
+CREATE TABLE IF NOT EXISTS approvals (
+    id            TEXT PRIMARY KEY,
+    operation_id  TEXT NOT NULL UNIQUE,
+    run_id        TEXT NOT NULL,
+    task_id       TEXT NOT NULL,
+    tool          TEXT NOT NULL,
+    args          TEXT NOT NULL,
+    target        TEXT NOT NULL,
+    digest        TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    created_at    REAL NOT NULL,
+    expires_at    REAL NOT NULL,
+    decided_at    REAL,
+    dispatched_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id, status, created_at);
+
 CREATE TABLE IF NOT EXISTS devices (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -822,8 +839,17 @@ class Store:
             )
             self._conn.commit()
 
-    def update_task(self, task: TaskState) -> None:
-        with self._lock:
+    def update_task(self, task: TaskState, *, dispatch_approval: str | None = None) -> bool:
+        with self._lock, self._conn:
+            if dispatch_approval is not None:
+                stamp = time.time()
+                claimed = self._conn.execute(
+                    "UPDATE approvals SET dispatched_at=? WHERE id=? AND run_id=? AND task_id=?"
+                    " AND status='approved' AND expires_at>? AND dispatched_at IS NULL",
+                    (stamp, dispatch_approval, task.run_id, task.id, stamp),
+                )
+                if not claimed.rowcount:
+                    return False
             self._conn.execute(
                 "UPDATE tasks SET status=?, assignee=?, model_id=?, model_name=?, result=?, error=?,"
                 " attempts=?, steps=?, tokens=?, started_at=?, finished_at=?, checkpoint=? WHERE id=?",
@@ -845,7 +871,61 @@ class Store:
                     task.id,
                 ),
             )
-            self._conn.commit()
+            return True
+
+    # ---------- approvals ----------
+
+    @staticmethod
+    def _approval_record(row: sqlite3.Row) -> dict[str, Any]:
+        record = dict(row)
+        record["args"] = json.loads(record["args"])
+        record["target"] = json.loads(record["target"])
+        return record
+
+    def ensure_approval(self, record: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        data = {**record, "args": json.dumps(record["args"]), "target": json.dumps(record["target"])}
+        with self._lock, self._conn:
+            inserted = self._conn.execute(
+                "INSERT INTO approvals (id, operation_id, run_id, task_id, tool, args, target, digest, created_at, expires_at)"
+                " VALUES (:id, :operation_id, :run_id, :task_id, :tool, :args, :target, :digest, :created_at, :expires_at)"
+                " ON CONFLICT(operation_id) DO NOTHING",
+                data,
+            )
+            row = self._conn.execute(
+                "SELECT * FROM approvals WHERE operation_id=?", (record["operation_id"],),
+            ).fetchone()
+            return self._approval_record(row), bool(inserted.rowcount)
+
+    def list_pending_approvals(self, run_id: str | None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM approvals WHERE status='pending' AND expires_at>?"
+        params: tuple[Any, ...] = (time.time(),)
+        if run_id is not None:
+            sql += " AND run_id=?"
+            params += (run_id,)
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY created_at", params).fetchall()
+        return [self._approval_record(row) for row in rows]
+
+    def decide_approval(
+        self, approval_id: str, decision: str | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        with self._lock, self._conn:
+            stamp = time.time()
+            changed = self._conn.execute(
+                "UPDATE approvals SET status=CASE WHEN expires_at<=? THEN 'expired' ELSE ? END, decided_at=?"
+                " WHERE id=? AND status='pending' AND (expires_at<=? OR ? IS NOT NULL)",
+                (stamp, decision, stamp, approval_id, stamp, decision),
+            )
+            row = self._conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            return (self._approval_record(row) if row is not None else None), bool(changed.rowcount)
+
+    def revoke_run_approvals(self, run_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE approvals SET status='revoked', decided_at=COALESCE(decided_at, ?)"
+                " WHERE run_id=? AND status IN ('pending', 'approved') AND dispatched_at IS NULL",
+                (time.time(), run_id),
+            )
 
     # ---------- events ----------
 
@@ -1260,6 +1340,7 @@ class Store:
             self._conn.execute("DELETE FROM tasks WHERE run_id=?", (run_id,))
             self._conn.execute("DELETE FROM events WHERE run_id=?", (run_id,))
             self._conn.execute("DELETE FROM messages WHERE run_id=?", (run_id,))
+            self._conn.execute("DELETE FROM approvals WHERE run_id=?", (run_id,))
         return cur.rowcount > 0
 
     # ---------- helpers ----------

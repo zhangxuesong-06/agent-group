@@ -44,6 +44,11 @@ REMOTE_MUTATIONS = frozenset({"write_file", "edit_file", "run_command"})
 OPERATION_RECEIPTS = "operation_receipts_v1"
 
 
+def operation_digest(name: str, args: dict[str, Any]) -> str:
+    request = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(request.encode("utf-8")).hexdigest()
+
+
 class _WorkerConnection:
     def __init__(self, device_id: str, websocket: Any, capabilities: Any = None) -> None:
         self.device_id = device_id
@@ -246,10 +251,9 @@ class RemoteWorkspace:
     def operation_key(
         self, tool: str, args: dict[str, Any], operation_id: str, run_id: str, task_id: str,
     ) -> dict[str, str]:
-        request = json.dumps([REMOTE_TOOL_OPS[tool], self._payload(args)], sort_keys=True, ensure_ascii=False)
         return {
             "id": operation_id, "run_id": run_id, "task_id": task_id,
-            "digest": hashlib.sha256(request.encode("utf-8")).hexdigest(),
+            "digest": operation_digest(REMOTE_TOOL_OPS[tool], self._payload(args)),
         }
 
     async def lookup_receipt(self, operation: dict[str, str]) -> Any:

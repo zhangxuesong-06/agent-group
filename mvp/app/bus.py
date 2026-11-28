@@ -17,7 +17,7 @@ class EventBus:
     """
 
     def __init__(self, store: Store) -> None:
-        self._store = store
+        self.store = store
         self._subs: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
         self._lock = asyncio.Lock()
 
@@ -43,7 +43,7 @@ class EventBus:
             # keep them out of SQLite: the final message is persisted anyway.
             event["transient"] = True
         else:
-            event = self._store.append_event(event)
+            event = self.store.append_event(event)
         async with self._lock:
             queues = list(self._subs.get(run_id, ()))
         for queue in queues:

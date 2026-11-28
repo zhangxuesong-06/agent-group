@@ -1264,12 +1264,11 @@
     <div class="modal-head">
       <h3>命令待审批</h3>
     </div>
-    <p class="settings-hint">Agent 想执行一条本地命令。批准后才会运行；拒绝后它会收到错误并调整方案。</p>
+    <p class="settings-hint">批准仅适用于下方命令和执行位置。</p>
     <div class="approval-meta" id="approvalMeta"></div>
     <pre class="approval-command" id="approvalCommand"></pre>
     <div class="form-actions">
       <button class="ghost" id="approvalReject" type="button">拒绝</button>
-      <button class="ghost" id="approvalApproveRun" type="button">本次运行都允许</button>
       <button class="primary" id="approvalApprove" type="button">批准执行</button>
     </div>
   </div>
@@ -4537,14 +4536,15 @@ function hideApproval() {
 function showApproval(approval) {
   state.approval = approval;
   const args = approval.args || {};
+  const target = approval.target || {};
   const command = args.command ? String(args.command) : JSON.stringify(args, null, 2);
   $("approvalMeta").textContent =
     `${approval.tool} · 运行 ${approval.run_id}` +
     `${approval.task_id ? " · 任务 " + approval.task_id : ""}` +
-    `${args.cwd ? " · 目录 " + args.cwd : ""}`;
+    `${target.workspace ? " · " + (target.device_id || "服务器本机") + " · 工作区 " + target.workspace : ""}` +
+    `${target.cwd || args.cwd ? " · 目录 " + (target.cwd || args.cwd) : ""}`;
   $("approvalCommand").textContent = command;
   $("approvalApprove").disabled = false;
-  $("approvalApproveRun").disabled = false;
   $("approvalReject").disabled = false;
   $("approvalModal").hidden = false;
   startApprovalAlert(approval);
@@ -4553,33 +4553,25 @@ function showApproval(approval) {
   }
 }
 
-async function resolveApproval(approved, scope = "once") {
+async function resolveApproval(approved) {
   const current = state.approval;
   if (!current) return;
   $("approvalApprove").disabled = true;
-  $("approvalApproveRun").disabled = true;
   $("approvalReject").disabled = true;
   try {
     await api(`/api/approvals/${encodeURIComponent(current.id)}`, {
       method: "POST",
-      body: JSON.stringify({ approved, scope }),
+      body: JSON.stringify({ approved }),
     });
     state.approvalHandled.add(current.id);
     if (state.approvalHandled.size > 200) state.approvalHandled.clear();
     renderApprovalInbox();
     if (state.approval !== current) return;
-    toast(
-      approved
-        ? scope === "run"
-          ? "本次运行后续命令将自动批准"
-          : "已批准执行"
-        : "已拒绝执行"
-    );
+    toast(approved ? "已批准执行" : "已拒绝执行");
   } catch (err) {
     if (state.approval !== current) return;
     toast("审批提交失败：" + err.message);
     $("approvalApprove").disabled = false;
-    $("approvalApproveRun").disabled = false;
     $("approvalReject").disabled = false;
     return;
   }
@@ -5461,9 +5453,8 @@ function bindUI() {
   $("confirmModal").addEventListener("click", (e) => {
     if (e.target === $("confirmModal")) closeConfirm(false);
   });
-  $("approvalApprove").onclick = () => resolveApproval(true, "once");
-  $("approvalApproveRun").onclick = () => resolveApproval(true, "run");
-  $("approvalReject").onclick = () => resolveApproval(false, "once");
+  $("approvalApprove").onclick = () => resolveApproval(true);
+  $("approvalReject").onclick = () => resolveApproval(false);
   $("routingList").onclick = (e) => {
     const btn = e.target.closest('button[data-act="autoscore"]');
     if (btn) autoscoreProvider(btn.dataset.id);

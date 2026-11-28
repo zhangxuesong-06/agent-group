@@ -17,7 +17,10 @@ let desktopAuthenticated = true;
 const runs = ["A", "B"].map(id => ({
   id, goal: `运行 ${id}`, status: "running", tasks: [], messages: [],
 }));
-const approval = id => ({id: `approval-${id}`, run_id: id, tool: "test", args: {command: `command-${id}`}});
+const approval = id => ({
+  id: `approval-${id}`, run_id: id, tool: "test", args: {command: `command-${id}`},
+  target: {device_id: `device-${id}`, workspace: `/work/${id}`, cwd: "reports"},
+});
 let pendingApprovals = [];
 const delays = new Map();
 
@@ -103,6 +106,9 @@ async function runTest() {
   const old = streams.at(-1);
   pendingApprovals = [approval("A")];
   await win.pollApprovals();
+  check("审批展示绑定的设备、工作区和目录",
+    ["device-A", "/work/A", "reports"].every(part => text("approvalMeta").includes(part)));
+  check("审批弹窗只提供单条命令批准", !doc.getElementById("approvalApproveRun"));
   const releaseDecision = delayNext("/api/approvals/approval-A", "POST");
   const decision = win.resolveApproval(false);
   const releaseApproval = delayNext("/api/approvals?run_id=A");

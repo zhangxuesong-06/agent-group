@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 
 from . import tools as tool_registry
 from .agents import AgentRegistry
-from .approvals import ApprovalManager
+from .approvals import ApprovalDecisionError, ApprovalManager
 from .bus import EventBus
 from .config import Settings
 from .devices import REMOTE_MUTATIONS, DeviceHub, RemoteWorkspace
@@ -852,6 +852,8 @@ class Orchestrator:
                 run.status = "cancelling"
                 run.error = "用户取消"
                 self.store.update_run(run)
+                if self.approvals is not None:
+                    self.approvals.cancel_run(run_id)
                 self._interrupt_parent(run_id, parent)
                 await self.bus.publish(
                     run_id, "run.cancelling", {"message": "正在停止控制端调度与模型请求"},
@@ -889,6 +891,8 @@ class Orchestrator:
             self._run_tasks.pop(run_id, None)
 
     async def _finish_cancelled(self, run: RunState, reason: str) -> None:
+        if self.approvals is not None:
+            self.approvals.cancel_run(run.id)
         run.cancelled = True
         run.status = "cancelled"
         run.error = reason
@@ -1043,8 +1047,6 @@ class Orchestrator:
                 job.cancel()
         if children:
             await asyncio.wait(children)
-        if self.approvals is not None:
-            self.approvals.cancel_run(run_id)
 
     async def _publish_run_status(self, run: RunState) -> None:
         await self.bus.publish(
@@ -1888,6 +1890,8 @@ class Orchestrator:
         entries = []
         for call in calls:
             entry = {"id": new_id("op"), "status": "pending"}
+            if call.name == "run_command" and self.approvals is not None and self.settings.command_approval:
+                entry["requires_approval"] = True
             if call.name in REMOTE_MUTATIONS or call.name == "save_artifact" or call.name.startswith("mcp__"):
                 entry["guarded"] = True
             if remote is not None and call.name in REMOTE_MUTATIONS:
@@ -1901,7 +1905,10 @@ class Orchestrator:
 
     @staticmethod
     def _needs_operation_record(call: ToolCall, remote: RemoteWorkspace | None) -> bool:
-        return call.name.startswith("mcp__") or (remote is not None and call.name in REMOTE_MUTATIONS)
+        return (
+            call.name == "run_command" or call.name.startswith("mcp__")
+            or (remote is not None and call.name in REMOTE_MUTATIONS)
+        )
 
     def _restore_pending_batch(self, saved: dict[str, Any], step: int) -> tuple[list[dict[str, Any]], list[ToolCall]]:
         try:
@@ -1971,18 +1978,27 @@ class Orchestrator:
         ):
             raise RuntimeError(f"操作 {entry['id']} 的目标或参数已变更，请人工核对")
 
-        def dispatch() -> None:
+        def dispatch(approval_id: str | None) -> None:
             self._check_stopping(run)
             self._check_deadline(run)
             entry["status"] = "dispatched"
             entry["recoverable"] = bool(operation and remote.hub.supports_receipts(remote.device_id))
-            self.store.update_task(task)
+            if not self.store.update_task(task, dispatch_approval=approval_id):
+                entry["status"] = "pending"
+                raise ApprovalDecisionError(409, "审批已过期、撤销或使用")
 
         detail = ""
         try:
             if entry["status"] == "pending":
+                if (
+                    call.name == "run_command" and self.approvals is not None
+                    and self.settings.command_approval and not entry.get("requires_approval")
+                ):
+                    entry["requires_approval"] = True
+                    self.store.update_task(task)
                 return await self._invoke_tool(
                     run, task, ctx, call, entry["id"], receipt, operation=operation, on_dispatch=dispatch,
+                    requires_approval=bool(entry.get("requires_approval")),
                 )
             if entry.get("recoverable") and remote is not None and operation is not None:
                 reply = await remote.lookup_receipt(operation)
@@ -2002,11 +2018,13 @@ class Orchestrator:
             raise
         except Exception as exc:  # noqa: BLE001 - ambiguous transport or tool error
             if entry["status"] == "pending":
+                if call.name == "run_command" and remote is None and isinstance(exc, ValueError):
+                    return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
                 raise
             detail = str(exc)
         entry["status"] = "unknown"
         self.store.update_task(task)
-        error = f"远程或外部操作 {entry['id']} 结果未知，请人工核对设备或外部系统。"
+        error = f"操作 {entry['id']} 结果未知，请人工核对执行环境。"
         if detail:
             error += f" {detail}"
         await self.bus.publish(
@@ -2017,27 +2035,41 @@ class Orchestrator:
     async def _invoke_tool(
         self, run: RunState, task: TaskState, ctx: dict[str, Any], call: ToolCall,
         operation_id: str, receipt: dict[str, Any], *,
-        operation: dict[str, str] | None = None, on_dispatch: Callable[[], None] | None = None,
+        operation: dict[str, str] | None = None,
+        on_dispatch: Callable[[str | None], None] | None = None,
+        requires_approval: bool = False,
     ) -> str:
-        approved = True
-        if self.approvals is not None and self.settings.command_approval and call.name == "run_command":
-            approved = await self.approvals.request(run.id, task.id, call.name, call.arguments)
+        approval = None
+        if requires_approval:
+            if self.approvals is None or on_dispatch is None:
+                raise RuntimeError("无法核对命令审批记录")
+            approval = await self.approvals.request(
+                run.id, task.id, call.name, call.arguments, operation_id=operation_id,
+                target=tool_registry.command_target(ctx, call.arguments),
+            )
         self._check_stopping(run)
-        if not approved:
+
+        def dispatch() -> None:
+            if approval is not None:
+                ApprovalManager.verify_binding(approval, call.name, call.arguments, tool_registry.command_target(ctx, call.arguments))
+            on_dispatch(approval["id"] if approval is not None else None)
+
+        try:
+            if requires_approval and approval is None:
+                raise ApprovalDecisionError(409, "用户未批准该命令")
+            if on_dispatch is not None:
+                if operation is not None or call.name == "run_command":
+                    return await tool_registry.call(
+                        call.name, call.arguments, ctx, receipt=receipt, operation=operation, on_dispatch=dispatch,
+                    )
+                dispatch()
+            return await tool_registry.call(call.name, call.arguments, ctx, receipt=receipt)
+        except ApprovalDecisionError as exc:
             await self.bus.publish(
                 run.id, "tool.rejected",
-                {"tool": call.name, "args": call.arguments, "operation_id": operation_id}, task.id,
+                {"tool": call.name, "args": call.arguments, "operation_id": operation_id, "reason": str(exc)}, task.id,
             )
-            return json.dumps({
-                "error": "用户未批准该命令，已跳过执行。请调整方案，或向用户说明需要手动执行。",
-            }, ensure_ascii=False)
-        if operation is not None:
-            return await tool_registry.call(
-                call.name, call.arguments, ctx, receipt=receipt, operation=operation, on_dispatch=on_dispatch,
-            )
-        if on_dispatch is not None:
-            on_dispatch()
-        return await tool_registry.call(call.name, call.arguments, ctx, receipt=receipt)
+            return json.dumps({"error": f"{exc}，已跳过执行。请调整方案或向用户说明。"}, ensure_ascii=False)
 
     @staticmethod
     def _looks_like_plan(text: str) -> bool:

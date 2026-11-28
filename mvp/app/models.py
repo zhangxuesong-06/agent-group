@@ -115,7 +115,7 @@ class RuntimeSettingsInput(BaseModel):
 
 class ApprovalInput(BaseModel):
     approved: bool
-    scope: Literal["once", "run"] = "once"
+    scope: Literal["once"] = "once"
 
 
 class LoginInput(BaseModel):

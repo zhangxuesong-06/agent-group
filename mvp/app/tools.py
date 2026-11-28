@@ -774,7 +774,21 @@ def _file_fingerprint(root: Path, relative: str) -> str | None:
     return "unverified"
 
 
-async def _run_command(args: dict[str, Any], ctx: dict[str, Any]) -> str:
+def command_target(ctx: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    remote = ctx.get("remote")
+    if remote is not None:
+        return {"device_id": remote.device_id, "workspace": remote.workspace, "cwd": args.get("cwd") or "."}
+    settings = ctx["settings"]
+    return {
+        "device_id": None,
+        "workspace": str(settings.workspace_dir),
+        "cwd": str(_workspace_path(settings, args.get("cwd", "."))),
+    }
+
+
+async def _run_command(
+    args: dict[str, Any], ctx: dict[str, Any], *, on_dispatch: Callable[[], None] | None = None,
+) -> str:
     settings: Settings = ctx["settings"]
     if not settings.shell_enabled:
         raise ValueError("命令执行已禁用（ENABLE_SHELL=0）")
@@ -800,6 +814,8 @@ async def _run_command(args: dict[str, Any], ctx: dict[str, Any]) -> str:
         timeout = settings.shell_timeout
     timeout = max(1, min(timeout, 600))
 
+    if on_dispatch is not None:
+        on_dispatch()
     try:
         process = await asyncio.create_subprocess_shell(
             command,
@@ -1115,7 +1131,10 @@ async def call(
             workspace = (ctx.get("location") or {}).get("workspace")
             if workspace and workspace != str(ctx["settings"].workspace_dir):
                 raise ValueError("服务器工作区已变更，原运行无法在新工作区继续执行工具")
-        result = await tool.handler(args, ctx)
+        if name == "run_command" and on_dispatch is not None:
+            result = await _run_command(args, ctx, on_dispatch=on_dispatch)
+        else:
+            result = await tool.handler(args, ctx)
     return format_result(name, result, ctx, receipt)
 
 

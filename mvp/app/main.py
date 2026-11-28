@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 import segno
 
 from .agents import AgentRegistry
-from .approvals import ApprovalManager
+from .approvals import ApprovalDecisionError, ApprovalManager
 from .bus import EventBus
 from .clusters import build_cluster_snapshot, cluster_public
 from .config import settings
@@ -1069,12 +1069,11 @@ async def list_approvals(run_id: str | None = None) -> dict:
 
 @app.post("/api/approvals/{approval_id}")
 async def resolve_approval(approval_id: str, body: ApprovalInput) -> dict:
-    record = await approvals.resolve(
-        approval_id, body.approved, scope=body.scope
-    )
-    if record is None:
-        raise HTTPException(status_code=404, detail="审批已失效或已被处理")
-    return {"resolved": True, "approved": body.approved}
+    try:
+        record = await approvals.resolve(approval_id, body.approved)
+    except ApprovalDecisionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"resolved": True, "approved": record["status"] == "approved"}
 
 
 @app.get("/api/mcp/servers")
@@ -1431,7 +1430,6 @@ async def delete_run(run_id: str) -> dict:
     if orchestrator.is_active(run_id):
         raise HTTPException(status_code=409, detail="运行仍在进行，请先取消")
     store.delete_run(run_id)
-    approvals.forget_run(run_id)
     shutil.rmtree(settings.artifact_dir / run_id, ignore_errors=True)
     return {"deleted": True}
 
