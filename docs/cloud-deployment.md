@@ -58,12 +58,35 @@ Caddy 会自动申请 HTTPS 证书；访问 `https://cluster.example.com`。
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-数据保存在 Docker volume `cluster-data`（SQLite、产物、workspace）。备份：
+### 持久卷备份与恢复
+
+Compose 把 `cluster-data` 挂载到 `/data`，默认包含 `cluster.db`、`artifacts` 和 `workspace`。若运行使用了 `/data` 之外的挂载工作区，也要备份该工作区。另行保管 `deploy/.env.cloud`，并限制对备份的访问，数据库可能包含模型 API Key。
+
+等运行结束并停止控制器，再用同一个 Compose 项目打包数据卷。Compose 会选中实际的数据卷名。
 
 ```bash
-docker run --rm -v agent-group_cluster-data:/data -v "$PWD":/backup \
-  alpine tar czf /backup/cluster-data.tar.gz /data
+cloud_compose() {
+  docker compose --env-file deploy/.env.cloud -f docker-compose.cloud.yml "$@"
+}
+backup_dir=$(mktemp -d "$HOME/ai-cluster-backup.XXXXXXXX")
+cloud_compose stop cluster &&
+  cloud_compose run --rm --no-deps -T --entrypoint tar cluster \
+    -czf - -C /data . > "$backup_dir/cluster-data.tar.gz" &&
+  tar -tzf "$backup_dir/cluster-data.tar.gz" &&
+  cloud_compose start cluster
 ```
+
+恢复演练使用新的 Compose 项目。以下命令会在写入前确认恢复卷为空，并仅启动独立的控制器。
+
+```bash
+restore_project="cluster-restore-$(date +%s)"
+cloud_compose -p "$restore_project" run --rm --no-deps -T --entrypoint sh cluster \
+  -ec 'test -z "$(ls -A /data)" && tar -xzf - -C /data' \
+  < "$backup_dir/cluster-data.tar.gz" &&
+  cloud_compose -p "$restore_project" up -d --no-deps cluster
+```
+
+演练记录应包含控制器容器重建前后的运行 ID、最后一条事件序号、产物及工作区文件的 SHA-256。需要单独验证公网 HTTPS、Worker 的 WSS 反连和两种工作区的实际落点。
 
 ## 2. 配对设备
 
@@ -134,6 +157,20 @@ python -m mvp.worker.agent \
 ```
 
 需要 Python 3.10+；脚本会自动创建 `.venv` 并只安装 `websockets`。
+
+### 停机备份控制器和 Worker
+
+从仓库根目录运行下列命令。备份脚本用 Python 标准库，输出到新目录，目标的父目录需已存在。先停止相应的控制器或 Worker，并停止其他对工作区的写入。下例适用于默认路径，改过 `DATA_DIR`、Worker 工作区或 `--receipt-db` 时传实际路径。
+
+```powershell
+New-Item -ItemType Directory -Force .\backup | Out-Null
+python mvp/scripts/backup_data.py controller mvp/data .\backup\controller-snapshot
+python mvp/scripts/backup_data.py worker 'C:\work\project-a' "$HOME\.ai-cluster\worker-receipts.db" .\backup\worker-snapshot
+```
+
+控制器快照包含 `cluster.db`、`artifacts` 和默认的 `workspace`。用同一命令把快照复制到另一个新目录，然后用独立实例的 `DATA_DIR` 打开恢复目录，核对历史、事件和文件。自定义控制器工作区单独备份，恢复时核对运行快照中的原始路径。
+
+Worker 快照包含 `workspace` 和 `worker-receipts.db`。生产恢复时先将原目录移到一旁，把备份工作区复制到原授权路径，用原配对身份并通过 `--receipt-db` 指向恢复的数据库副本。旧回执与设备、运行、任务和操作参数绑定。换工作区路径或换设备身份后须重新核对旧运行。多个工作区在同一次停机期间分别保存。原回执库位于工作区内时，仍从快照顶层的 `worker-receipts.db` 恢复。符号链接、目录联接和特殊文件需单独处理。
 
 ## 4. 在网页里使用
 
