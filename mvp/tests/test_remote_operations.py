@@ -4,7 +4,7 @@ import pytest
 
 from mvp.app.bus import EventBus
 from mvp.app import main
-from mvp.app.devices import DeviceHub, RemoteWorkspace
+from mvp.app.devices import DeviceBusy, DeviceDisconnected, DeviceHub, RemoteWorkspace
 from mvp.app.models import Budget, LLMResponse, RunState, TaskState, ToolCall, now
 from mvp.app.orchestrator import Orchestrator
 from mvp.app.store import Store
@@ -181,6 +181,53 @@ def test_worker_reuses_receipt_only_for_bound_operation(tmp_workspace, tmp_path)
         assert not (tmp_workspace / "other.txt").exists()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_reconnected_device_requires_bound_receipt_before_next_write(tmp_workspace, tmp_path, written):
+    async def scenario():
+        hub = DeviceHub()
+        journal = tmp_path / "receipts.db"
+        remote = RemoteWorkspace(hub, "device", str(tmp_workspace))
+
+        class ReceiptSocket(FakeWebSocket):
+            def __init__(self, disconnect=False):
+                super().__init__()
+                self.worker = Worker([tmp_workspace], journal_path=journal)
+                self.disconnect = disconnect
+
+            async def send_json(self, payload):
+                await super().send_json(payload)
+                reply = await self.worker.handle_call("device", payload) if not self.disconnect or written else None
+                if self.disconnect:
+                    await hub.detach("device", self)
+                else:
+                    hub.resolve("device", reply, self)
+
+        first = ReceiptSocket(disconnect=True)
+        await hub.attach("device", first, capabilities=first.worker.capabilities)
+        args = {"path": "log.txt", "content": "A", "append": True}
+        binding = remote.operation_key("write_file", args, "op_a", "run_remote", "task_remote")
+        with pytest.raises(DeviceDisconnected):
+            await remote.call("write_file", args, operation=binding)
+
+        second = ReceiptSocket()
+        await hub.attach("device", second, capabilities=second.worker.capabilities)
+        args = {**args, "content": "B"}
+        next_binding = remote.operation_key("write_file", args, "op_b", "run_remote", "task_remote")
+        if written:
+            await remote.call("write_file", args, operation=next_binding)
+            assert (tmp_workspace / "log.txt").read_text() == "AB"
+        else:
+            with pytest.raises(DeviceBusy, match="结果未知"):
+                await remote.call("write_file", args, operation=next_binding)
+            assert not (tmp_workspace / "log.txt").exists()
+        assert second.sent[0]["operation"] == binding
+        assert [payload["op"] for payload in second.sent] == (
+            ["operation.status", "fs.write"] if written else ["operation.status"]
+        )
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
 def test_worker_socket_routes_bound_receipt(client, paired_device, tmp_workspace, tmp_path):

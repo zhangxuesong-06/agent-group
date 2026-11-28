@@ -26,6 +26,10 @@ class DeviceDisconnected(RuntimeError):
     """The worker connection dropped (as opposed to the worker returning an error)."""
 
 
+class DeviceBusy(RuntimeError):
+    pass
+
+
 def new_worker_token() -> str:
     return "wbt_" + secrets.token_urlsafe(32)
 
@@ -58,10 +62,12 @@ class _WorkerConnection:
     def __init__(self, device_id: str, websocket: Any, capabilities: Any = None) -> None:
         self.device_id = device_id
         self.websocket = websocket
+        self.ready = False
         self.receipts = isinstance(capabilities, list) and OPERATION_RECEIPTS in capabilities
         self.cancellation = isinstance(capabilities, list) and OPERATION_CANCEL in capabilities
         self.pending: dict[str, tuple[asyncio.Future[Any], dict[str, str] | None]] = {}
         self._cancel_waiters: dict[str, tuple[asyncio.Future[str], dict[str, str] | None]] = {}
+        self.active_mutation: tuple[str, dict[str, str] | None] | None = None
 
     async def call(
         self, op: str, args: dict[str, Any], timeout: float, *,
@@ -80,6 +86,8 @@ class _WorkerConnection:
             payload["operation"] = operation
         if on_dispatch is not None:
             on_dispatch()
+        if op in MUTATING_OPS:
+            self.active_mutation = (call_id, operation)
         self.pending[call_id] = (future, operation)
         try:
             try:
@@ -139,6 +147,12 @@ class _WorkerConnection:
 
     def resolve(self, message: dict[str, Any]) -> None:
         call_id = str(message.get("id") or "")
+        if self.active_mutation == (call_id, message.get("operation")) and (
+            type(message.get("ok")) is bool and not message.get("outcome_unknown")
+        ):
+            self.active_mutation = None
+            if message.get("cancelled") is True:
+                self.resolve_cancel({**message, "status": "cancelled"})
         pending = self.pending.get(call_id)
         if pending is None:
             return
@@ -169,6 +183,8 @@ class _WorkerConnection:
             return
         future, operation = pending
         if not future.done() and message.get("operation") == operation:
+            if message.get("status") == "cancelled" and self.active_mutation == (call_id, operation):
+                self.active_mutation = None
             future.set_result(message.get("status"))
 
 
@@ -179,12 +195,18 @@ class DeviceHub:
         self._connections: dict[str, _WorkerConnection] = {}
         self._online_events: dict[str, asyncio.Event] = {}
         self._mutation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._unconfirmed_mutations: dict[str, dict[str, str] | None] = {}
 
     def online(self, device_id: str | None) -> bool:
-        return bool(device_id and device_id in self._connections)
+        connection = self._connections.get(device_id) if device_id else None
+        return bool(connection and connection.ready)
 
     def online_ids(self) -> set[str]:
-        return set(self._connections)
+        return {device_id for device_id, connection in self._connections.items() if connection.ready}
+
+    def is_current(self, device_id: str, websocket: Any) -> bool:
+        connection = self._connections.get(device_id)
+        return connection is not None and connection.websocket is websocket
 
     def supports_receipts(self, device_id: str) -> bool:
         connection = self._connections.get(device_id)
@@ -224,27 +246,49 @@ class DeviceHub:
             return False
         return self.online(device_id)
 
-    async def attach(self, device_id: str, websocket: Any, *, capabilities: Any = None) -> _WorkerConnection:
+    async def attach(
+        self, device_id: str, websocket: Any, *, capabilities: Any = None, welcome: dict[str, Any] | None = None,
+    ) -> _WorkerConnection:
         old = self._connections.get(device_id)
-        if old is not None and old.websocket is not websocket:
+        if old is not None:
+            if old.websocket is websocket:
+                return old
+            if not old.ready:
+                raise DeviceBusy("设备连接仍在初始化，请重试")
+            if old.active_mutation is not None:
+                raise DeviceBusy("旧连接仍有写操作未确认，暂不能替换")
+        connection = _WorkerConnection(device_id, websocket, capabilities)
+        self._connections[device_id] = connection
+        event = self._online_event(device_id)
+        event.clear()
+        if old is not None:
+            old.cancel_all("设备使用了新的连接")
             try:
                 await old.websocket.close(code=4000, reason="replaced by a new connection")
             except Exception:  # noqa: BLE001
                 pass
-            old.cancel_all("设备使用了新的连接")
-        connection = _WorkerConnection(device_id, websocket, capabilities)
-        self._connections[device_id] = connection
-        self._online_event(device_id).set()
+        if not self.is_current(device_id, websocket):
+            raise DeviceDisconnected("设备连接在初始化期间断开")
+        if welcome is not None:
+            await websocket.send_json(welcome)
+        if not self.is_current(device_id, websocket):
+            raise DeviceDisconnected("设备连接在初始化期间断开")
+        connection.ready = True
+        event.set()
         return connection
 
     async def detach(
         self, device_id: str, websocket: Any | None = None, *, close: bool = False
     ) -> None:
+        if close:
+            self._unconfirmed_mutations.pop(device_id, None)
         current = self._connections.get(device_id)
         if current is None:
             return
         if websocket is not None and current.websocket is not websocket:
             return
+        if not close and current.active_mutation is not None:
+            self._unconfirmed_mutations[device_id] = current.active_mutation[1]
         # Remove the connection before awaiting close: detach must never yield
         # while the stale entry is still visible to another attach/call.
         current.cancel_all()
@@ -341,6 +385,7 @@ class DeviceHub:
                 await mutation_state("queued", {})
             async with lock:
                 connection = await self._connection_for(device_id, wait)
+                await self._verify_previous_mutation(connection)
                 return await connection.call(
                     op, args, timeout, operation=operation, on_state=mutation_state, on_dispatch=dispatch,
                 )
@@ -349,16 +394,33 @@ class DeviceHub:
                 await mutation_state("cancelled", {"phase": "queued"})
             raise
 
+    async def _verify_previous_mutation(self, connection: _WorkerConnection) -> None:
+        device_id = connection.device_id
+        active = connection.active_mutation
+        if active is None and device_id not in self._unconfirmed_mutations:
+            return
+        binding = active[1] if active is not None else self._unconfirmed_mutations.get(device_id)
+        if binding and connection.receipts:
+            reply = await connection.call(
+                "operation.status", {}, CANCEL_ACK_TIMEOUT, operation=binding,
+            )
+            if self._connections.get(device_id) is not connection:
+                raise DeviceDisconnected("设备在核对上次操作时断开")
+            if isinstance(reply, dict) and reply.get("status") == "confirmed" and isinstance(reply.get("result"), dict):
+                connection.active_mutation = None
+                self._unconfirmed_mutations.pop(device_id, None)
+                return
+        raise DeviceBusy("设备上次写操作结果未知，已暂停派发，请核对设备后再试")
+
     async def _connection_for(self, device_id: str, wait: float | None) -> _WorkerConnection:
         grace = _wait_seconds() if wait is None else max(0.0, wait)
-        connection = self._connections.get(device_id)
-        if connection is None:
+        if not self.online(device_id):
             if not await self.wait_online(device_id, grace):
                 raise RuntimeError(
                     f"目标设备已离线，等待 {grace:.0f} 秒仍未重连；请确认设备端 worker 还在运行"
                 )
-            connection = self._connections.get(device_id)
-        if connection is None:
+        connection = self._connections.get(device_id)
+        if connection is None or not connection.ready:
             raise RuntimeError("目标设备未连接")
         return connection
 

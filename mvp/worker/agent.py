@@ -68,6 +68,10 @@ class CommandCancelled(WorkspaceError):
     pass
 
 
+class CommandOutcomeUnknown(WorkspaceError):
+    pass
+
+
 class _WindowsJob:
     class Accounting(ctypes.Structure):
         _fields_ = [
@@ -259,6 +263,8 @@ class Worker:
             return {**reply, "ok": True, "result": result}
         except CommandCancelled as exc:
             return {**reply, "ok": False, "cancelled": True, "error": str(exc)}
+        except CommandOutcomeUnknown as exc:
+            return {**reply, "ok": False, "outcome_unknown": True, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - report the tool boundary failure to the controller
             return {**reply, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -495,21 +501,24 @@ class Worker:
                 try:
                     job.assign(process.pid)
                 except OSError:
-                    await process.communicate()
+                    await process.communicate(b"")
                     raise
             if call_id:
                 self.active_calls[call_id] = process
             output, _ = await asyncio.wait_for(process.communicate(b"\n" if job is not None else None), timeout=timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             async def stop() -> None:
-                if process is None:
-                    spawned = await starting
-                    if job is not None:
-                        await spawned.communicate()
+                try:
+                    if process is None:
+                        spawned = await starting
+                        if job is not None:
+                            await spawned.communicate(b"")
+                        else:
+                            await _terminate_process_tree(spawned, None)
                     else:
-                        await _terminate_process_tree(spawned, None)
-                else:
-                    await _terminate_process_tree(process, job)
+                        await _terminate_process_tree(process, job)
+                except (OSError, TimeoutError) as cleanup_error:
+                    raise CommandOutcomeUnknown("无法确认命令进程已退出") from cleanup_error
 
             stopping = asyncio.create_task(stop())
             try:

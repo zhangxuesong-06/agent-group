@@ -1,4 +1,5 @@
 import asyncio
+import json
 from copy import copy
 
 import httpx
@@ -156,3 +157,66 @@ def test_partial_batch_cannot_overwrite_saved_checkpoint(runner):
     assert task.checkpoint == original
     runner._save_checkpoint(task, messages, observations, False, 2)
     assert runner.store.load_run_state(run.id).tasks[0].checkpoint == original
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_retry_keeps_cancelled_batch_entry_and_confirmed_sibling(runner, monkeypatch, status):
+    run, task = seed(runner, status=status)
+    run.cluster = {"device": {"id": "device", "workspace": str(runner.settings.workspace_dir)}}
+    runner.store.update_run(run)
+    calls = [
+        ToolCall("confirmed", "write_file", {"path": "b.txt", "content": "B"}),
+        ToolCall("cancelled", "write_file", {"path": "a.txt", "content": "A"}),
+    ]
+    messages = [
+        {"role": "system", "content": "agent"},
+        {"role": "user", "content": "write"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": json.dumps(call.arguments),
+                    },
+                }
+                for call in calls
+            ],
+        },
+    ]
+    batch = runner._prepare_tool_batch(run, task, {"remote": runner._remote_for(run)}, messages, calls, 0)
+    batch["calls"][0].update(status="confirmed", result='{"path":"b.txt"}', receipt={})
+    batch["calls"][1]["status"] = "cancelled"
+    task.steps, task.tokens = 1, 12
+    runner.store.update_task(task)
+    dispatched = []
+    model_steps = []
+
+    async def chat(messages, tools, *, step, **kwargs):
+        model_steps.append(step)
+        return LLMResponse(content="完成")
+
+    monkeypatch.setattr(runner.llm, "chat", chat)
+
+    async def forbidden_call(*args, **kwargs):
+        dispatched.append((args, kwargs))
+        raise AssertionError("cancelled batch was dispatched")
+
+    monkeypatch.setattr(runner.devices, "call", forbidden_call)
+
+    async def scenario():
+        assert await runner.resume(run.id)
+        await asyncio.wait_for(runner._run_tasks[run.id], 5)
+
+    asyncio.run(scenario())
+    saved = runner.store.load_run_state(run.id)
+    assert saved.status == saved.tasks[0].status == "failed"
+    assert "已取消" in saved.tasks[0].error
+    assert saved.tasks[0].checkpoint["pending_batch"] == batch
+    assert (saved.tasks[0].steps, saved.tasks[0].tokens) == (1, 12)
+    assert (saved.steps, saved.tokens, saved.cost_usd) == (2, 50, 0.125)
+    assert model_steps == []
+    assert dispatched == []

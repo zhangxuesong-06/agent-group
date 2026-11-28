@@ -36,7 +36,7 @@ from .approvals import ApprovalDecisionError, ApprovalManager
 from .bus import EventBus
 from .clusters import build_cluster_snapshot, cluster_public
 from .config import settings
-from .devices import DeviceHub, hash_worker_token, new_worker_token
+from .devices import DeviceBusy, DeviceHub, hash_worker_token, new_worker_token
 from .evaluation import EVAL_TESTS, EvaluationRunner
 from .llm import LLMClient
 from .mcp import MCPManager
@@ -947,6 +947,14 @@ async def worker_socket(websocket: WebSocket, token: str = Query(default="")) ->
         workspaces = _workspace_list(hello.get("workspaces"))
         platform = str(hello.get("platform") or "")[:120]
         name = str(hello.get("name") or record["name"])[:80]
+        try:
+            await device_hub.attach(
+                device_id, websocket, capabilities=hello.get("capabilities"),
+                welcome={"type": "welcome", "device_id": device_id, "name": name},
+            )
+        except DeviceBusy:
+            await websocket.close(code=1013, reason="previous worker is busy, retry later")
+            return
         store.update_device(
             device_id,
             name=name,
@@ -954,10 +962,6 @@ async def worker_socket(websocket: WebSocket, token: str = Query(default="")) ->
             workspaces=workspaces,
             last_seen=time.time(),
         )
-        await websocket.send_json(
-            {"type": "welcome", "device_id": device_id, "name": name}
-        )
-        await device_hub.attach(device_id, websocket, capabilities=hello.get("capabilities"))
         while True:
             try:
                 message = await websocket.receive_json()
@@ -965,6 +969,8 @@ async def worker_socket(websocket: WebSocket, token: str = Query(default="")) ->
                 # A malformed or binary frame is the worker's bug, not a
                 # reason to drop a connection running approved commands.
                 continue
+            if not device_hub.is_current(device_id, websocket):
+                return
             if not isinstance(message, dict):
                 continue
             kind = message.get("type")

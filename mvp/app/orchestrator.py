@@ -1938,6 +1938,10 @@ class Orchestrator:
         messages: list[dict[str, Any]], observations: list[tuple[str, dict[str, Any], str]],
         calls: list[ToolCall], batch: dict[str, Any] | None,
     ) -> None:
+        if batch is not None:
+            for entry in batch["calls"]:
+                if entry["status"] == "cancelled":
+                    raise RuntimeError(f"操作 {entry['id']} 已取消，请核对已完成的操作后再开始新运行")
         for index, call in enumerate(calls):
             self._check_stopping(run)
             self._check_deadline(run)
@@ -1979,9 +1983,6 @@ class Orchestrator:
             or operation != remote.operation_key(call.name, call.arguments, entry["id"], run.id, task.id)
         ):
             raise RuntimeError(f"操作 {entry['id']} 的目标或参数已变更，请人工核对")
-
-        if entry["status"] == "cancelled":
-            return json.dumps({"error": "原操作已取消，未重新派发"}, ensure_ascii=False)
 
         async def operation_state(status: str, payload: dict[str, Any]) -> None:
             if status == "cancelled" and (payload.get("phase") == "worker" or run.cancelled):
@@ -2037,7 +2038,7 @@ class Orchestrator:
             raise
         except Exception as exc:  # noqa: BLE001 - ambiguous transport or tool error
             if entry["status"] == "cancelled":
-                return json.dumps({"error": "设备已确认停止超时操作"}, ensure_ascii=False)
+                raise RuntimeError(f"操作 {entry['id']} 已取消，设备已确认停止超时操作") from exc
             if entry["status"] == "pending":
                 if call.name == "run_command" and remote is None and isinstance(exc, ValueError):
                     return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
