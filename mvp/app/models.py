@@ -17,7 +17,7 @@ def now() -> float:
 
 
 TaskStatus = Literal["pending", "ready", "running", "done", "failed", "skipped"]
-RunStatus = Literal["planning", "running", "succeeded", "failed", "cancelled"]
+RunStatus = Literal["planning", "running", "cancelling", "succeeded", "failed", "cancelled"]
 
 
 class Budget(BaseModel):

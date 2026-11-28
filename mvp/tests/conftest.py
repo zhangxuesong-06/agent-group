@@ -69,3 +69,24 @@ def store(tmp_path):
         yield instance
     finally:
         instance.close()
+
+
+@pytest.fixture()
+def lifecycle_runner(store, tmp_workspace):
+    from copy import copy
+
+    from mvp.app.agents import AgentRegistry
+    from mvp.app.approvals import ApprovalManager
+    from mvp.app.bus import EventBus
+    from mvp.app.config import settings
+    from mvp.app.llm import LLMClient
+    from mvp.app.orchestrator import Orchestrator
+
+    config = copy(settings)
+    config.workspace_dir = tmp_workspace
+    config.llm_base_url = ""
+    bus = EventBus(store)
+    return Orchestrator(
+        store, bus, LLMClient(config), AgentRegistry(), config,
+        approvals=ApprovalManager(bus),
+    )

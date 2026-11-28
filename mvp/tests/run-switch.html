@@ -119,6 +119,26 @@ async function runTest() {
   current.send("error");
   check("B → A → B 也忽略第一次 B 的响应和连接",
     text("mainTitle") === "运行 B" && streams.at(-1) === latest && !latest.closed);
+
+  const releaseCancel = delayNext("/api/runs/B/cancel");
+  const stoppingB = win.cancelRun();
+  await item("A").onclick();
+  const currentA = streams.at(-1);
+  const toastBeforeCancel = text("toast");
+  releaseCancel({cancelled: true});
+  await stoppingB;
+  check("B 的停止请求返回后不干扰 A",
+    item("A").classList.contains("active") && text("mainTitle") === "运行 A" &&
+    streams.at(-1) === currentA && !currentA.closed && text("toast") === toastBeforeCancel);
+
+  const releaseCurrentCancel = delayNext("/api/runs/A/cancel");
+  const stoppingA = win.cancelRun();
+  runs[0].status = "cancelled";
+  releaseCurrentCancel({cancelled: true});
+  await stoppingA;
+  check("停止成功后显示控制端已停止调度",
+    text("toast") === "控制端已停止调度" &&
+    text("activityStatus") === "控制端已停止调度");
 }
 runTest().catch(error => { report.textContent += `\nERROR  ${error.stack}`; });
 </script>

@@ -2241,7 +2241,7 @@ function applyRunData(run) {
     cancelling: "正在停止…",
     succeeded: "已完成",
     failed: "运行失败",
-    cancelled: "已停止",
+    cancelled: "控制端已停止调度",
     draft: "分支",
   }[run.status] || run.status;
   renderMessagesUI();
@@ -2520,7 +2520,7 @@ function handleEvent(e) {
       refreshRun(); break;
     case "run.cancelled":
       if (state.run) state.run.status = "cancelled";
-      $("activityStatus").textContent = "已停止";
+      $("activityStatus").textContent = "控制端已停止调度";
       appendLog("run", "CANCEL", p.reason || "已取消");
       refreshRun(); break;
   }
@@ -4858,18 +4858,26 @@ function markResumedLocally(taskId) {
 }
 
 async function cancelRun() {
-  if (!state.runId) return;
+  const runId = state.runId;
+  const version = state.runVersion;
+  if (!runId) return;
   const previous = state.run ? state.run.status : null;
   if (state.run) { state.run.status = "cancelling"; renderHeader(); }
-  appendLog("run", "CANCEL", "正在停止所有模型请求…");
+  appendLog("run", "CANCEL", "正在停止控制端调度与模型请求…");
   try {
-    await api(`/api/runs/${state.runId}/cancel`, { method: "POST" });
-    toast("已停止运行");
-    // The SSE stream reports the final state; polling is a safety net.
+    const result = await api(`/api/runs/${runId}/cancel`, { method: "POST" });
+    if (version !== state.runVersion) return;
+    if (result.cancelled) toast("控制端已停止调度");
+    await refreshRun();
+    if (version !== state.runVersion) return;
     startPolling();
   } catch (err) {
+    if (version !== state.runVersion) return;
     toast("取消失败：" + err.message);
-    if (state.run && previous) { state.run.status = previous; renderHeader(); }
+    if (state.run?.status === "cancelling" && previous) {
+      state.run.status = previous;
+      renderHeader();
+    }
   }
 }
 

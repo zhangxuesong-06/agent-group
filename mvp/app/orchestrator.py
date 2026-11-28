@@ -5,8 +5,11 @@ import json
 import time
 import re
 from collections import Counter
+from collections.abc import Coroutine
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import Any, AsyncIterator, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from . import tools as tool_registry
 from .agents import AgentRegistry
@@ -30,10 +33,6 @@ from .store import Store
 
 
 class BudgetExceeded(RuntimeError):
-    pass
-
-
-class RunCancelled(RuntimeError):
     pass
 
 
@@ -125,10 +124,11 @@ class Orchestrator:
         self._bg: set[asyncio.Task[Any]] = set()
         self._running_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._run_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._starting_runs: set[str] = set()
         # Guidance injected by the user-facing model, applied before the next
         # agent step. Each entry is consumed once per target task.
         self._guidance: dict[str, list[dict[str, Any]]] = {}
-        self._round_locks: dict[str, asyncio.Lock] = {}
+        self._run_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     # ------------------------------------------------------------------
     # Public API
@@ -162,15 +162,11 @@ class Orchestrator:
             deadline_at=now() + budget.deadline_sec,
             cluster=cluster_data,
         )
-        self._runs[run.id] = run
-        self.store.create_run(run)
-        self.store.add_message(run.id, "user", run.goal, kind="goal")
-        await self.bus.publish(run.id, "run.created", {"goal": run.goal, "budget": budget.model_dump()})
-        task = asyncio.create_task(self._drive(run))
-        self._bg.add(task)
-        self._run_tasks[run.id] = task
-        task.add_done_callback(lambda done: self._forget_run_task(run.id, done))
-        task.add_done_callback(self._bg.discard)
+        async with self._run_lock(run.id):
+            self.store.create_run(run)
+            self.store.add_message(run.id, "user", run.goal, kind="goal")
+            self._start_run_task(run, self._drive(run))
+            await self.bus.publish(run.id, "run.created", {"goal": run.goal, "budget": budget.model_dump()})
         return run.id
 
     # ------------------------------------------------------------------
@@ -214,6 +210,15 @@ class Orchestrator:
     def _sse(payload: dict[str, Any]) -> str:
         return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
+    @staticmethod
+    def _chat_block_reason(run_data: dict[str, Any] | None) -> str:
+        if run_data is None:
+            return "运行不存在"
+        return {
+            "planning": "运行正在规划，请稍后再发送",
+            "cancelling": "运行正在停止，请稍后再发送",
+        }.get(run_data["status"], "")
+
     async def front_chat(
         self, run_id: str, content: str
     ) -> AsyncIterator[str]:
@@ -223,14 +228,17 @@ class Orchestrator:
         expert tasks, or guiding the tasks that are already running. Team work
         is executed in the background so it survives a dropped HTTP stream.
         """
-        run_data = self.store.get_run(run_id)
-        if run_data is None:
-            yield self._sse({"type": "error", "error": "运行不存在"})
+        async with self._run_lock(run_id):
+            run_data = self.store.get_run(run_id)
+            blocked = self._chat_block_reason(run_data)
+            if not blocked:
+                user_message = self.store.add_message(
+                    run_id, "user", content.strip(), kind="chat"
+                )
+        if blocked:
+            yield self._sse({"type": "error", "error": blocked})
             return
 
-        user_message = self.store.add_message(
-            run_id, "user", content.strip(), kind="chat"
-        )
         yield self._sse({"type": "user", "message": user_message})
         yield self._sse({"type": "status", "text": "主理人正在判断这一轮怎么做…"})
 
@@ -286,76 +294,70 @@ class Orchestrator:
         finally:
             if not lead_task.done():
                 lead_task.cancel()
+                await asyncio.gather(lead_task, return_exceptions=True)
 
         if decision is None:
             return
-        # The decision call can take a while; another round may have started
-        # meanwhile, so re-read the authoritative state before dispatching.
-        fresh = self.store.get_run(run_id)
-        if fresh is not None:
-            run_data = fresh
         reply = "".join(streamed).strip() or decision["reply"] or "我在。"
-        decision["reply"] = reply
         action = decision["action"]
         planned = decision["tasks"]
         guides = decision["guides"]
-        active_tasks = [
-            task
-            for task in (run_data.get("tasks") or [])
-            if task["status"] in ("pending", "ready", "running")
-        ]
-
-        # A new round cannot run concurrently with an active one. Turn the
-        # requested work into guidance for the running experts instead.
-        if action == "team" and active_tasks:
-            note = "；".join(
-                f"{item['title']}：{item['instruction']}" for item in planned
-            )
-            if note:
-                self.add_guidance(run_id, note)
-                extra = "\n\n已把新的调整要求转达给正在执行的成员。"
-                reply = reply.rstrip() + extra
-                decision["reply"] = reply
-                if ack_started:
-                    yield self._sse(
-                        {
-                            "type": "delta",
-                            "message_id": ack_id,
-                            "text": extra,
-                            "kind": "content",
-                        }
-                    )
-                await self.bus.publish(
-                    run_id,
-                    "front.guided",
-                    {
-                        "guides": [
-                            {
-                                "task_id": "",
-                                "title": "全部执行中的任务",
-                                "text": note,
-                            }
-                        ]
-                    },
+        extra = ""
+        applied = []
+        new_tasks: list[TaskState] = []
+        summary_id = new_id("msg")
+        summary_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        async with self._run_lock(run_id):
+            fresh = self.store.get_run(run_id)
+            blocked = self._chat_block_reason(fresh)
+            if not blocked:
+                active = fresh["status"] == "running" or self.is_active(run_id)
+                active_tasks = active and any(
+                    task["status"] in ("pending", "ready", "running")
+                    for task in fresh["tasks"]
                 )
-            action = "reply"
+                if action == "team" and active_tasks:
+                    note = "；".join(
+                        f"{item['title']}：{item['instruction']}" for item in planned
+                    )
+                    if note:
+                        self.add_guidance(run_id, note)
+                        extra = "\n\n已把新的调整要求转达给正在执行的成员。"
+                        applied = [{
+                            "task_id": "", "title": "全部执行中的任务", "text": note,
+                        }]
+                elif action == "guide" and active_tasks:
+                    applied = self._apply_guides(run_id, fresh, guides)
+                elif action in ("guide", "team"):
+                    if active:
+                        extra = "\n\n当前运行仍在收尾，请结束后再派发下一轮。"
+                    elif fresh["updated_at"] != run_data["updated_at"]:
+                        extra = "\n\n运行状态已更新，请确认结果后再派发下一轮。"
+                    else:
+                        if action == "guide":
+                            planned = [
+                                {
+                                    "title": "按引导继续",
+                                    "instruction": guide["text"],
+                                    "capability": "analysis",
+                                    "depends_on": [],
+                                }
+                                for guide in guides if guide.get("text")
+                            ]
+                        if planned:
+                            new_tasks = self._start_round(
+                                run_id, planned, summary_id, summary_queue
+                            )
+                reply = reply.rstrip() + extra
+                ack = self.store.add_message(
+                    run_id, "assistant", reply, kind="chat", message_id=ack_id
+                )
+        if blocked:
+            yield self._sse({"type": "error", "error": blocked})
+            return
 
-        # A guide with nobody running becomes a small follow-up round.
-        if action == "guide" and not active_tasks:
-            planned = [
-                {
-                    "title": "按引导继续",
-                    "instruction": guide["text"],
-                    "capability": "analysis",
-                    "depends_on": [],
-                }
-                for guide in guides
-                if guide.get("text")
-            ]
-            action = "team" if planned else "reply"
-
-        # If the model produced no visible content before its tool call, send
-        # the reply from the tool arguments now.
+        if applied:
+            await self.bus.publish(run_id, "front.guided", {"guides": applied})
         if not ack_started:
             yield self._sse({"type": "start", "message_id": ack_id})
             for index in range(0, len(reply), 24):
@@ -367,38 +369,44 @@ class Orchestrator:
                         "kind": "content",
                     }
                 )
-        ack = self.store.add_message(
-            run_id, "assistant", reply, kind="chat", message_id=ack_id
-        )
+        elif extra:
+            yield self._sse({
+                "type": "delta", "message_id": ack_id, "text": extra, "kind": "content",
+            })
         yield self._sse({"type": "done", "message": ack, "guides": guides})
 
-        if action == "guide" and guides:
-            applied = self._apply_guides(run_id, run_data, guides)
-            if applied:
-                await self.bus.publish(
-                    run_id,
-                    "front.guided",
-                    {"guides": applied},
-                )
-
-        if action != "team" or not planned:
-            return
-
-        # 2) Dispatch a new expert round.
-        round_no = max(
-            (int(task.get("round") or 1) for task in run_data.get("tasks") or []),
-            default=0,
-        ) + 1
-        run = self._runs.get(run_id) or self.store.load_run_state(run_id)
-        if run is None:
-            yield self._sse({"type": "error", "error": "运行状态丢失"})
-            return
-        self._runs[run_id] = run
-        new_tasks = self._round_tasks_from_plan(run, planned, round_no)
         if not new_tasks:
-            yield self._sse({"type": "error", "error": "专家团没有可执行的任务"})
             return
 
+        yield self._sse({
+            "type": "round", "status": "started", "round": new_tasks[0].round,
+            "tasks": [{"id": task.id, "title": task.title} for task in new_tasks],
+        })
+        yield self._sse({"type": "start", "message_id": summary_id})
+        while True:
+            kind, value = await summary_queue.get()
+            if kind == "delta":
+                yield self._sse({
+                    "type": "delta", "message_id": summary_id,
+                    "text": value, "kind": "content",
+                })
+            elif kind == "done":
+                yield self._sse({"type": "done", "message": value, "guides": []})
+                return
+            elif kind == "error":
+                yield self._sse({"type": "error", "error": value})
+                return
+
+    def _start_round(
+        self,
+        run_id: str,
+        planned: list[dict[str, Any]],
+        summary_id: str,
+        queue: asyncio.Queue[tuple[str, Any]],
+    ) -> list[TaskState]:
+        run = self.store.load_run_state(run_id)
+        round_no = max((task.round for task in run.tasks), default=0) + 1
+        new_tasks = self._round_tasks_from_plan(run, planned, round_no)
         run.tasks.extend(new_tasks)
         run.status = "running"
         run.error = ""
@@ -411,66 +419,16 @@ class Orchestrator:
         run.deadline_at = now() + run.budget.deadline_sec
         self.store.create_tasks(new_tasks)
         self.store.update_run(run)
-        await self.bus.publish(
-            run_id,
-            "round.started",
-            {
-                "round": round_no,
-                "tasks": [
-                    {
-                        "id": task.id,
-                        "title": task.title,
-                        "capability": task.capability,
-                        "agent": task.assignee,
-                    }
-                    for task in new_tasks
-                ],
-            },
-        )
-        yield self._sse(
-            {
-                "type": "round",
-                "status": "started",
-                "round": round_no,
-                "tasks": [
-                    {"id": task.id, "title": task.title} for task in new_tasks
-                ],
-            }
+        parent = self._start_run_task(
+            run, self._run_round(run, new_tasks, round_no, summary_id, queue)
         )
 
-        summary_id = new_id("msg")
-        yield self._sse({"type": "start", "message_id": summary_id})
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        round_task = asyncio.create_task(
-            self._run_round(run, new_tasks, round_no, summary_id, queue)
-        )
-        self._bg.add(round_task)
-        round_task.add_done_callback(self._bg.discard)
+        def notify_if_stopped(done: asyncio.Task[Any]) -> None:
+            if done.cancelled():
+                queue.put_nowait(("error", run.error or "运行已中断"))
 
-        try:
-            while True:
-                kind, value = await queue.get()
-                if kind == "delta":
-                    yield self._sse(
-                        {
-                            "type": "delta",
-                            "message_id": summary_id,
-                            "text": value,
-                            "kind": "content",
-                        }
-                    )
-                elif kind == "done":
-                    yield self._sse(
-                        {"type": "done", "message": value, "guides": []}
-                    )
-                    return
-                elif kind == "error":
-                    yield self._sse({"type": "error", "error": value})
-                    return
-        except asyncio.CancelledError:
-            # The browser went away; the round keeps running and its summary
-            # is persisted for the next page load.
-            raise
+        parent.add_done_callback(notify_if_stopped)
+        return new_tasks
 
     async def _lead_decision(
         self,
@@ -773,59 +731,37 @@ class Orchestrator:
         summary_id: str,
         queue: asyncio.Queue[tuple[str, Any]],
     ) -> None:
-        lock = self._round_locks.setdefault(run.id, asyncio.Lock())
-        try:
-            async with lock:
-                run.status = "running"
-                self.store.update_run(run)
-                await self.bus.publish(
-                    run.id, "run.status", {"status": "running"}
-                )
-                try:
-                    await self._schedule(run)
-                except Exception as exc:  # noqa: BLE001 - one round boundary
-                    run.status = "failed"
-                    run.error = f"{type(exc).__name__}: {exc}"
-                if not run.error:
-                    failed = next(
-                        (task for task in tasks if task.status == "failed"), None
-                    )
-                    if failed is not None:
-                        run.error = f"{failed.title}: {failed.error}"
-                if not run.error:
-                    run.status = "succeeded"
-                else:
-                    run.status = "failed"
-                summary = await self._summarize_round(run, tasks, queue)
-                self.store.update_run(run)
-                message = self.store.add_message(
-                    run.id,
-                    "assistant",
-                    summary,
-                    kind="chat",
-                    message_id=summary_id,
-                )
-                await self.bus.publish(
-                    run.id, "chat.message", {"message": message}
-                )
-                await self.bus.publish(
-                    run.id,
-                    "round.completed",
-                    {"round": round_no, "status": run.status},
-                )
-                await self.bus.publish(
-                    run.id,
-                    "run.status",
-                    {"status": run.status, "usage": self._usage(run)},
-                )
-                await queue.put(("done", message))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - report to the stream
-            run.status = "failed"
-            run.error = f"{type(exc).__name__}: {exc}"
+        message = None
+        async with self._run_lifecycle(run):
+            await self.bus.publish(
+                run.id, "round.started", {
+                    "round": round_no,
+                    "tasks": [
+                        {"id": task.id, "title": task.title,
+                         "capability": task.capability, "agent": task.assignee}
+                        for task in tasks
+                    ],
+                },
+            )
+            await self.bus.publish(run.id, "run.status", {"status": "running"})
+            await self._schedule(run)
+            self._check_stopping(run)
+            if not run.error:
+                failed = next((task for task in tasks if task.status == "failed"), None)
+                if failed is not None:
+                    run.error = f"{failed.title}: {failed.error}"
+            summary = await self._summarize_round(run, tasks, queue)
+            self._check_stopping(run)
+            run.status = "failed" if run.error else "succeeded"
             self.store.update_run(run)
-            await queue.put(("error", run.error))
+            message = self.store.add_message(
+                run.id, "assistant", summary, kind="chat", message_id=summary_id,
+            )
+            await self.bus.publish(run.id, "chat.message", {"message": message})
+            await self.bus.publish(
+                run.id, "round.completed", {"round": round_no, "status": run.status},
+            )
+        await queue.put(("done", message) if message else ("error", run.error))
 
     async def _summarize_round(
         self,
@@ -883,76 +819,70 @@ class Orchestrator:
         self.store.add_message(run.id, "assistant", run.result, kind="result")
 
     async def cancel(self, run_id: str) -> bool:
-        """Stop a run immediately.
-
-        The UI treats cancellation as the highest-priority action, so we do not
-        wait for the current LLM call to finish: every child task is cancelled,
-        which propagates ``CancelledError`` into the in-flight httpx request and
-        closes the connection. The planner/scheduler task is cancelled too, so a
-        run stuck in ``_plan`` also stops consuming tokens.
-        """
-        run = self._runs.get(run_id)
-        if run is None:
-            # The process may have restarted while SQLite still says the run is
-            # active. Nothing is consuming tokens in that case, so finalize it.
-            stored = self.store.load_run_state(run_id)
-            if stored is None or stored.status in ("succeeded", "failed", "cancelled", "draft"):
+        """Request controller cancellation and wait for the run owner to exit."""
+        async with self._run_lock(run_id):
+            run = self._runs.get(run_id) or self.store.load_run_state(run_id)
+            if run is None or run.status not in ("planning", "running", "cancelling"):
                 return False
-            stored.cancelled = True
-            stored.status = "cancelled"
-            stored.error = "运行已停止（服务重启后无活动任务）"
-            for task in stored.tasks:
-                if task.status not in ("done", "failed"):
-                    task.status = "skipped"
-                    task.error = "运行已停止"
-                    task.finished_at = now()
-                    self.store.update_task(task)
-            self.store.update_run(stored)
-            await self.bus.publish(
-                run_id, "run.cancelled", {"reason": stored.error}
-            )
-            return True
-        if run.status in ("succeeded", "failed", "cancelled"):
-            return False
-        if run.cancelled:
-            return True
+            parent = self._run_tasks.get(run_id)
+            if parent is None or parent.done():
+                await self._finish_cancelled(run, "运行已停止（无活动调度任务）")
+                return True
+            if not run.cancelled:
+                run.cancelled = True
+                run.status = "cancelling"
+                run.error = "用户取消"
+                self.store.update_run(run)
+                self._interrupt_parent(run_id, parent)
+                await self.bus.publish(
+                    run_id, "run.cancelling", {"message": "正在停止控制端调度与模型请求"},
+                )
+        await asyncio.wait({parent})
+        if not parent.cancelled():
+            parent.result()
+        return run.status == "cancelled"
 
-        run.cancelled = True
-        run.status = "cancelling"
-        run.error = "用户取消"
-        self.store.update_run(run)
-        if self.approvals is not None:
-            self.approvals.cancel_run(run_id)
-        await self.bus.publish(
-            run_id,
-            "run.cancelling",
-            {"message": "正在停止所有模型请求"},
-        )
+    def _run_lock(self, run_id: str) -> asyncio.Lock:
+        lock = self._run_locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._run_locks[run_id] = lock
+        return lock
 
-        children = list(self._running_tasks.get(run_id, ()))
-        for job in children:
-            job.cancel()
-        parent = self._run_tasks.get(run_id)
-        if parent is not None and not parent.done():
+    def _start_run_task(
+        self, run: RunState, work: Coroutine[Any, Any, None]
+    ) -> asyncio.Task[Any]:
+        self._runs[run.id] = run
+        self._starting_runs.add(run.id)
+        parent = asyncio.create_task(work)
+        self._run_tasks[run.id] = parent
+        self._bg.add(parent)
+        parent.add_done_callback(lambda done: self._forget_run_task(run.id, done))
+        parent.add_done_callback(self._bg.discard)
+        return parent
+
+    def _interrupt_parent(self, run_id: str, parent: asyncio.Task[Any]) -> None:
+        if run_id not in self._starting_runs and not parent.done() and not parent.cancelling():
             parent.cancel()
-
-        if children:
-            # Give cancellation a moment to unwind so the API can report a
-            # truthful state, but never let a stuck task block the request.
-            await asyncio.wait(children, timeout=1.5)
-        return True
 
     def _forget_run_task(self, run_id: str, job: asyncio.Task[Any]) -> None:
         if self._run_tasks.get(run_id) is job:
             self._run_tasks.pop(run_id, None)
 
-    def _mark_pending_skipped(self, run: RunState, reason: str) -> None:
+    async def _finish_cancelled(self, run: RunState, reason: str) -> None:
+        run.cancelled = True
+        run.status = "cancelled"
+        run.error = reason
         for task in run.tasks:
-            if task.status in ("pending", "ready"):
+            if task.status in ("pending", "ready", "running"):
                 task.status = "skipped"
-                task.error = reason
+                task.error = "运行已停止"
                 task.finished_at = now()
                 self.store.update_task(task)
+        self.store.update_run(run)
+        await self.bus.publish(
+            run.id, "run.cancelled", {"reason": reason, "controller_stopped": True},
+        )
 
     def _forget_job(self, run_id: str, job: asyncio.Task[Any]) -> None:
         jobs = self._running_tasks.get(run_id)
@@ -973,91 +903,65 @@ class Orchestrator:
         for item in self.store.list_runs(limit=200):
             if item.get("status") not in ("planning", "running", "cancelling"):
                 continue
-            run = self.store.load_run_state(item["id"])
-            if run is None:
-                continue
-
-            if run.status == "cancelling":
-                run.status = "cancelled"
-                run.error = "服务重启时已取消"
-                for task in run.tasks:
-                    if task.status not in ("done", "failed"):
-                        task.status = "skipped"
-                        task.error = "服务重启时已取消"
-                        task.finished_at = now()
-                        self.store.update_task(task)
+            run_id = item["id"]
+            async with self._run_lock(run_id):
+                if self.is_active(run_id):
+                    continue
+                run = self.store.load_run_state(run_id)
+                if run is None or run.status not in ("planning", "running", "cancelling"):
+                    continue
+                if run.status == "cancelling":
+                    await self._finish_cancelled(run, "服务重启时已取消")
+                    continue
+                run.error = ""
+                run.deadline_at = now() + run.budget.deadline_sec
+                reset = self._reset_interrupted_tasks(run)
+                run.status = "running" if run.tasks else "planning"
                 self.store.update_run(run)
-                await self.bus.publish(
-                    run.id, "run.cancelled", {"reason": run.error}
+                self._start_run_task(
+                    run, self._continue_run(run) if run.tasks else self._drive(run)
                 )
-                continue
-
-            run.error = ""
-            run.cancelled = False
-            # A restart can happen hours later; give the recovered run a fresh
-            # deadline instead of failing immediately on the old one.
-            run.deadline_at = now() + run.budget.deadline_sec
-            reset = 0
-            for task in run.tasks:
-                if task.status in ("ready", "running"):
-                    task.status = "pending"
-                    task.error = ""
-                    task.started_at = None
-                    task.finished_at = None
-                    self.store.update_task(task)
-                    reset += 1
-
-            self._runs[run.id] = run
-            if not run.tasks:
-                run.status = "planning"
-                self.store.update_run(run)
-                job = asyncio.create_task(self._drive(run))
-            else:
-                run.status = "running"
-                self.store.update_run(run)
-                job = asyncio.create_task(self._continue_run(run))
-            self._run_tasks[run.id] = job
-            self._bg.add(job)
-            job.add_done_callback(
-                lambda done, rid=run.id: self._forget_run_task(rid, done)
-            )
-            job.add_done_callback(self._bg.discard)
-            await self.bus.publish(
-                run.id,
-                "run.recovered",
-                {
-                    "tasks": len(run.tasks),
-                    "reset": reset,
-                    "message": "服务重启，已从检查点恢复",
-                },
-            )
-            recovered.append(run.id)
+                await self.bus.publish(
+                    run.id, "run.recovered", {
+                        "tasks": len(run.tasks), "reset": reset,
+                        "message": "服务重启，已从检查点恢复",
+                    },
+                )
+                recovered.append(run.id)
         return recovered
+
+    def _reset_interrupted_tasks(self, run: RunState) -> int:
+        reset = 0
+        for task in run.tasks:
+            if task.status in ("ready", "running"):
+                task.status = "pending"
+                task.error = ""
+                task.started_at = None
+                task.finished_at = None
+                self.store.update_task(task)
+                reset += 1
+        return reset
 
     async def shutdown(self) -> None:
         """Stop in-flight work without turning resumable runs into cancelled."""
-        runs = list(self._runs.values())
-        for run in runs:
-            run.shutting_down = True
-        jobs: set[asyncio.Task[Any]] = set()
-        jobs.update(self._run_tasks.values())
-        for children in self._running_tasks.values():
-            jobs.update(children)
-        jobs.update(self._bg)
-        for job in jobs:
-            if not job.done():
-                job.cancel()
-        if jobs:
-            await asyncio.gather(*jobs, return_exceptions=True)
+        parents = list(self._run_tasks.items())
+        for run_id, parent in parents:
+            run = self._runs.get(run_id)
+            if run is not None and run.status in ("planning", "running"):
+                run.shutting_down = True
+                self._interrupt_parent(run_id, parent)
+        if parents:
+            await asyncio.wait({parent for _, parent in parents})
 
     def is_active(self, run_id: str) -> bool:
-        return run_id in self._runs and self._runs[run_id].status in (
-            "planning",
-            "running",
-            "cancelling",
-        )
+        parent = self._run_tasks.get(run_id)
+        return parent is not None and not parent.done()
 
     async def resume(self, run_id: str, task_id: str | None = None) -> bool:
+        async with self._run_lock(run_id):
+            return await self._resume_locked(run_id, task_id)
+
+    async def _resume_locked(self, run_id: str, task_id: str | None) -> bool:
         if self.is_active(run_id):
             return False
         run = self.store.load_run_state(run_id)
@@ -1099,67 +1003,85 @@ class Orchestrator:
         run.cancelled = False
         run.deadline_at = now() + run.budget.deadline_sec
         self.store.update_run(run)
-        self._runs[run.id] = run
+        self._start_run_task(run, self._continue_run(run))
         await self.bus.publish(
             run.id,
             "run.resumed",
             {"tasks": len(reset_tasks), "task_id": task_id},
         )
-        job = asyncio.create_task(self._continue_run(run))
-        self._bg.add(job)
-        self._run_tasks[run.id] = job
-        job.add_done_callback(lambda done: self._forget_run_task(run.id, done))
-        job.add_done_callback(self._bg.discard)
         return True
 
-    async def _continue_run(self, run: RunState) -> None:
+    @staticmethod
+    def _check_stopping(run: RunState) -> None:
+        if run.cancelled or run.shutting_down:
+            raise asyncio.CancelledError
+
+    async def _drain_run_tasks(self, run_id: str) -> None:
+        children = set(self._running_tasks.get(run_id, ()))
+        for job in children:
+            if not job.done() and not job.cancelling():
+                job.cancel()
+        if children:
+            await asyncio.wait(children)
+        if self.approvals is not None:
+            self.approvals.cancel_run(run_id)
+
+    async def _publish_run_status(self, run: RunState) -> None:
+        await self.bus.publish(
+            run.id, "run.status", {"status": run.status, "usage": self._usage(run)},
+        )
+
+    @asynccontextmanager
+    async def _run_lifecycle(self, run: RunState) -> AsyncIterator[None]:
+        self._starting_runs.discard(run.id)
         try:
-            run.status = "running"
-            self.store.update_run(run)
-            await self.bus.publish(run.id, "run.status", {"status": "running"})
-            if run.cluster.get("single_model") and run.tasks:
-                task = run.tasks[0]
-                if task.status in ("pending", "ready"):
-                    await self._execute_direct(run, task)
-                else:
-                    await self._finish(run)
-            else:
-                await self._schedule(run)
-                await self._finish(run)
+            try:
+                self._check_stopping(run)
+                yield
+                self._check_stopping(run)
+            except Exception as exc:  # noqa: BLE001 - top-level guard
+                await self._drain_run_tasks(run.id)
+                self._check_stopping(run)
+                run.status = "failed"
+                run.error = f"{type(exc).__name__}: {exc}"
+                self.store.update_run(run)
+                await self.bus.publish(run.id, "run.failed", {"error": run.error})
         except asyncio.CancelledError:
-            if run.shutting_down:
-                run.status = "running"
-                run.error = ""
-            else:
-                run.status = "cancelled"
-                run.error = run.error or "运行被中断"
-                self._mark_pending_skipped(run, "运行已停止")
-                await self.bus.publish(
-                    run.id, "run.cancelled", {"reason": run.error}
-                )
+            await self._drain_run_tasks(run.id)
+            async with self._run_lock(run.id):
+                if run.shutting_down and not run.cancelled:
+                    self._reset_interrupted_tasks(run)
+                    self.store.update_run(run)
+                else:
+                    await self._finish_cancelled(run, run.error or "运行被中断")
+                await self._publish_run_status(run)
             raise
-        except Exception as exc:  # noqa: BLE001 - top-level guard
-            run.status = "failed"
-            run.error = f"{type(exc).__name__}: {exc}"
-            await self.bus.publish(run.id, "run.failed", {"error": run.error})
-        finally:
+        else:
             self.store.update_run(run)
             self._ensure_result_message(run)
-            await self.bus.publish(
-                run.id,
-                "run.status",
-                {"status": run.status, "usage": self._usage(run)},
-            )
+            await self._publish_run_status(run)
+        finally:
             self._runs.pop(run.id, None)
             self._running_tasks.pop(run.id, None)
             self._guidance.pop(run.id, None)
+
+    async def _continue_run(self, run: RunState) -> None:
+        async with self._run_lifecycle(run):
+            await self.bus.publish(run.id, "run.status", {"status": "running"})
+            if run.cluster.get("single_model") and len(run.tasks) == 1:
+                task = run.tasks[0]
+                if task.status in ("pending", "ready"):
+                    await self._execute_direct(run, task)
+            else:
+                await self._schedule(run)
+            await self._finish(run)
 
     # ------------------------------------------------------------------
     # Run lifecycle
     # ------------------------------------------------------------------
 
     async def _drive(self, run: RunState) -> None:
-        try:
+        async with self._run_lifecycle(run):
             await self.bus.publish(run.id, "run.status", {"status": "planning"})
             if run.cluster.get("single_model"):
                 # Single-model mode: no planner/DAG, one direct task.
@@ -1175,6 +1097,7 @@ class Orchestrator:
                 ]
             else:
                 run.tasks = await self._plan(run)
+            self._check_stopping(run)
             self.store.create_tasks(run.tasks)
             await self.bus.publish(
                 run.id,
@@ -1192,6 +1115,7 @@ class Orchestrator:
                     "single_model": bool(run.cluster.get("single_model")),
                 },
             )
+            self._check_stopping(run)
             run.status = "running"
             self.store.update_run(run)
             await self.bus.publish(run.id, "run.status", {"status": "running"})
@@ -1200,42 +1124,11 @@ class Orchestrator:
                 await self._execute_direct(run, run.tasks[0])
             else:
                 await self._schedule(run)
-                await self._finish(run)
-        except asyncio.CancelledError:
-            if run.shutting_down:
-                run.status = "running"
-                run.error = ""
-            else:
-                run.status = "cancelled"
-                run.error = run.error or "运行被中断"
-                self._mark_pending_skipped(run, "运行已停止")
-                await self.bus.publish(
-                    run.id, "run.cancelled", {"reason": run.error}
-                )
-            raise
-        except Exception as exc:  # noqa: BLE001 - top-level guard
-            run.status = "failed"
-            run.error = f"{type(exc).__name__}: {exc}"
-            await self.bus.publish(run.id, "run.failed", {"error": run.error})
-        finally:
-            self.store.update_run(run)
-            self._ensure_result_message(run)
-            await self.bus.publish(
-                run.id,
-                "run.status",
-                {"status": run.status, "usage": self._usage(run)},
-            )
-            # Finished runs are served from SQLite; keep memory bounded.
-            self._runs.pop(run.id, None)
-            self._running_tasks.pop(run.id, None)
-            self._guidance.pop(run.id, None)
+            await self._finish(run)
 
     async def _finish(self, run: RunState) -> None:
-        if run.cancelled:
-            run.status = "cancelled"
-            run.error = run.error or "用户取消"
-            await self.bus.publish(run.id, "run.cancelled", {"reason": run.error})
-        elif run.error:
+        self._check_stopping(run)
+        if run.error:
             run.status = "failed"
             first_failed = next(
                 (t for t in run.tasks if t.status == "failed" and t.error), None
@@ -1251,6 +1144,7 @@ class Orchestrator:
                     f"# 运行未完全完成\n\n原因：{run.error}\n\n"
                     f"以下为已完成任务的结果：\n\n{partial}"
                 )
+            self.store.update_run(run)
             await self.bus.publish(run.id, "run.failed", {"error": run.error})
         elif (
             run.cluster.get("single_model")
@@ -1260,14 +1154,18 @@ class Orchestrator:
             # Direct single-model answer: don't spend another call on a summary.
             run.result = run.tasks[0].result
             run.status = "succeeded"
+            self.store.update_run(run)
             await self.bus.publish(
                 run.id,
                 "run.completed",
                 {"result": run.result, "usage": self._usage(run)},
             )
         elif all(t.status == "done" for t in run.tasks):
-            run.result = await self._finalize(run)
+            result = await self._finalize(run)
+            self._check_stopping(run)
+            run.result = result
             run.status = "succeeded"
+            self.store.update_run(run)
             await self.bus.publish(
                 run.id,
                 "run.completed",
@@ -1281,6 +1179,7 @@ class Orchestrator:
                 run.error = f"{first_error.title}: {first_error.error}"
             else:
                 run.error = f"存在未完成的任务: {', '.join(t.title for t in failed)}"
+            self.store.update_run(run)
             await self.bus.publish(run.id, "run.failed", {"error": run.error})
 
     # ------------------------------------------------------------------
@@ -1445,8 +1344,7 @@ class Orchestrator:
         allowed_ids = self._allowed_ids(run)
 
         while True:
-            if run.cancelled:
-                break
+            self._check_stopping(run)
             if run.error:
                 break
             if time.time() > run.deadline_at:
@@ -1466,6 +1364,7 @@ class Orchestrator:
             )
 
             for task in ready:
+                self._check_stopping(run)
                 if len(running) >= self.settings.max_concurrency:
                     break
                 agent = self.registry.pick(task.capability, load)
@@ -1498,14 +1397,14 @@ class Orchestrator:
                     },
                     task.id,
                 )
+                self._check_stopping(run)
                 job = asyncio.create_task(self._execute(run, task, agent))
                 running[job] = task
                 self._running_tasks.setdefault(run.id, set()).add(job)
                 job.add_done_callback(lambda done, rid=run.id: self._forget_job(rid, done))
 
-            if run.error or run.cancelled:
-                break
-            if all(t.status in ("done", "failed", "skipped") for t in run.tasks):
+            self._check_stopping(run)
+            if run.error:
                 break
 
             if not running:
@@ -1530,11 +1429,12 @@ class Orchestrator:
             for job in done:
                 running.pop(job, None)
 
-        # Stop anything still in flight (budget / cancel / failure fast-path).
+        # Stop remaining work after a budget or scheduling failure.
         if running:
             for job in running:
-                job.cancel()
-            await asyncio.gather(*running, return_exceptions=True)
+                if not job.done():
+                    job.cancel()
+            await asyncio.wait(running)
             for task in running.values():
                 if task.status not in ("done", "failed"):
                     task.status = "skipped"
@@ -1555,6 +1455,7 @@ class Orchestrator:
 
     async def _execute_direct(self, run: RunState, task: TaskState) -> None:
         """Single-model mode: one plain model call, no agent role or tools."""
+        self._check_stopping(run)
         provider_id = run.cluster.get("planner_id") or None
         provider = self.store.get_provider(provider_id) if provider_id else None
         task.model_id = provider_id
@@ -1566,21 +1467,15 @@ class Orchestrator:
         task.started_at = now()
         task.attempts += 1
         self.store.update_task(task)
-        await self.bus.publish(
-            run.id,
-            "task.started",
-            {
-                "title": task.title,
-                "agent": "单模型",
-                "model": task.model_name,
-            },
-            task.id,
-        )
         pump = _DeltaPump(self.bus, run.id, task.id, "单模型", 1, "result")
         try:
+            await self.bus.publish(
+                run.id, "task.started",
+                {"title": task.title, "agent": "单模型", "model": task.model_name},
+                task.id,
+            )
+            self._check_stopping(run)
             self._check_budget(run)
-            if run.cancelled:
-                raise RunCancelled("用户取消")
             response = await self.llm.chat(
                 [
                     {
@@ -1601,6 +1496,7 @@ class Orchestrator:
                 on_delta=pump,
             )
             await pump.flush()
+            self._check_stopping(run)
             self._account(
                 run, task, response.prompt_tokens, response.completion_tokens
             )
@@ -1621,53 +1517,18 @@ class Orchestrator:
                 },
                 task.id,
             )
-            run.result = task.result
-            run.status = "succeeded"
-            await self.bus.publish(
-                run.id,
-                "run.completed",
-                {"result": run.result, "usage": self._usage(run)},
-            )
-        except asyncio.CancelledError:
-            if run.shutting_down:
-                # Leave the task resumable; the startup recovery pass will
-                # put it back to pending and restore its checkpoint.
-                task.status = "pending"
-                task.error = ""
-            else:
-                task.status = "skipped"
-                task.error = "运行已取消"
-                task.finished_at = now()
-            self.store.update_task(task)
-            raise
-        except (BudgetExceeded, RunCancelled) as exc:
-            task.status = "failed"
-            task.error = str(exc)
-            task.finished_at = now()
-            run.error = str(exc)
-            run.status = "failed"
-            self.store.update_task(task)
-            await self.bus.publish(
-                run.id, "task.failed", {"error": task.error}, task.id
-            )
-            await self.bus.publish(
-                run.id, "run.failed", {"error": run.error}
-            )
         except Exception as exc:  # noqa: BLE001 - single call boundary
             task.status = "failed"
-            task.error = f"{type(exc).__name__}: {exc}"
+            task.error = str(exc) if isinstance(exc, BudgetExceeded) else f"{type(exc).__name__}: {exc}"
             task.finished_at = now()
             run.error = task.error
-            run.status = "failed"
             self.store.update_task(task)
             await self.bus.publish(
                 run.id, "task.failed", {"error": task.error}, task.id
-            )
-            await self.bus.publish(
-                run.id, "run.failed", {"error": run.error}
             )
 
     async def _execute(self, run: RunState, task: TaskState, agent: AgentSpec) -> None:
+        self._check_stopping(run)
         # Prefer the model chosen by the router, then fall back to the next
         # best model if the first one times out or is temporarily unavailable.
         allowed_ids = self._allowed_ids(run)
@@ -1691,17 +1552,12 @@ class Orchestrator:
         task.status = "running"
         task.started_at = now()
         self.store.update_task(task)
-        await self.bus.publish(
-            run.id,
-            "task.started",
-            {
-                "title": task.title,
-                "agent": agent.name,
-                "model": task.model_name or "默认",
-            },
-            task.id,
-        )
         try:
+            await self.bus.publish(
+                run.id, "task.started",
+                {"title": task.title, "agent": agent.name, "model": task.model_name or "默认"},
+                task.id,
+            )
             last_error: Exception | None = None
             for index, model in enumerate(attempts):
                 task.attempts += 1
@@ -1723,14 +1579,17 @@ class Orchestrator:
                         task.id,
                     )
                 try:
+                    self._check_stopping(run)
                     await self._agent_loop(
                         run,
                         task,
                         agent,
                         provider_id=model["id"] if model is not None else None,
                     )
+                    self._check_stopping(run)
                     task.status = "done"
                     task.finished_at = now()
+                    self.store.update_task(task)
                     await self.bus.publish(
                         run.id,
                         "task.completed",
@@ -1745,29 +1604,18 @@ class Orchestrator:
                         task.id,
                     )
                     return
-                except (BudgetExceeded, RunCancelled):
-                    raise
                 except LLMError as exc:
                     last_error = exc
                     if not exc.retryable or index == len(attempts) - 1:
                         raise
             if last_error is not None:
                 raise last_error
-        except (BudgetExceeded, RunCancelled) as exc:
+        except BudgetExceeded as exc:
             task.status = "failed"
             task.error = str(exc)
             task.finished_at = now()
             run.error = str(exc)
             await self.bus.publish(run.id, "task.failed", {"error": str(exc)}, task.id)
-        except asyncio.CancelledError:
-            if run.shutting_down:
-                task.status = "pending"
-                task.error = ""
-            else:
-                task.status = "skipped"
-                task.error = "运行已取消"
-                task.finished_at = now()
-            raise
         except Exception as exc:  # noqa: BLE001 - task boundary
             task.status = "failed"
             task.error = f"{type(exc).__name__}: {exc}"
@@ -1827,9 +1675,8 @@ class Orchestrator:
         compacted_notified = False
 
         for step in range(start_step, max_steps):
+            self._check_stopping(run)
             self._check_budget(run)
-            if run.cancelled:
-                raise RunCancelled("用户取消")
 
             notes = self._take_guidance(run.id, task.id)
             if notes:
@@ -1877,6 +1724,7 @@ class Orchestrator:
                 on_delta=pump,
             )
             await pump.flush()
+            self._check_stopping(run)
             self._account(run, task, response.prompt_tokens, response.completion_tokens)
             await self.bus.publish(
                 run.id,
@@ -1910,6 +1758,7 @@ class Orchestrator:
                     }
                 )
                 for call in response.tool_calls:
+                    self._check_stopping(run)
                     self._check_budget(run)
                     await self.bus.publish(
                         run.id,
@@ -1930,6 +1779,7 @@ class Orchestrator:
                                 call.name,
                                 call.arguments,
                             )
+                        self._check_stopping(run)
                         if not approved:
                             result = json.dumps(
                                 {
@@ -1999,6 +1849,7 @@ class Orchestrator:
         # Reserve one extra turn for a conclusion without tools. This avoids
         # wasting the whole task when the model keeps calling tools until the
         # step limit.
+        self._check_stopping(run)
         self._check_budget(run)
         messages.append(
             {
@@ -2020,6 +1871,7 @@ class Orchestrator:
             observations=observations,
             provider_id=provider_id,
         )
+        self._check_stopping(run)
         self._account(run, task, response.prompt_tokens, response.completion_tokens)
         await self.bus.publish(
             run.id,

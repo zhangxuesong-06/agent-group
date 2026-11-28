@@ -45,6 +45,9 @@ test_result.json
 # Temporary files produced by the manual checks in HANDOVER §15
 mvp/static/_check.js
 
+# Local project roadmap
+/docs/agent-cluster-roadmap-2026-11-27.md
+
 # Local backups (HANDOVER §14.5)
 backup/
 backups/
