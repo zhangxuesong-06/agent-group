@@ -1359,6 +1359,8 @@ async def rerun(run_id: str) -> dict:
     run = store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
+    if run["status"] in {"planning", "running", "cancelling"} or orchestrator.is_active(run_id):
+        raise HTTPException(status_code=409, detail="运行尚未结束，不能重跑")
     budget_data = dict(run["budget"])
     # Runs created before the 2M-token default should not inherit the old 200k
     # limit and fail immediately.
@@ -1377,6 +1379,11 @@ async def rerun(run_id: str) -> dict:
             for root in (record.get("workspaces") or [])
         ):
             raise HTTPException(status_code=400, detail="原设备工作区已失效")
+        device = {**device, "name": record["name"]}
+    else:
+        location = cluster.get("location") or cluster.get("round_location")
+        if location and location.get("workspace") != str(settings.workspace_dir):
+            raise HTTPException(status_code=409, detail="服务器工作区已变更，请重新选择工作区后创建任务")
     if cluster.get("id"):
         try:
             cluster = build_cluster_snapshot(

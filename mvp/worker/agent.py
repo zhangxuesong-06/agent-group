@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import platform
@@ -161,6 +162,7 @@ class Worker:
         truncated = len(data) > max_bytes
         return {
             "path": self.relative(root, target),
+            "workspace": str(root),
             "bytes": len(data),
             "truncated": truncated,
             "content": data[:max_bytes].decode("utf-8", errors="replace"),
@@ -183,8 +185,11 @@ class Worker:
             handle.write(content)
         return {
             "path": self.relative(root, target),
+            "workspace": str(root),
             "bytes": len(encoded),
             "mode": "append" if append else "write",
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            **({"hash_scope": "appended_bytes"} if append else {}),
         }
 
     def edit_file(self, workspace: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -211,12 +216,30 @@ class Worker:
         updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
         if newline == "\r\n":
             updated = updated.replace("\n", "\r\n")
-        target.write_bytes(updated.encode("utf-8"))
+        updated_bytes = updated.encode("utf-8")
+        target.write_bytes(updated_bytes)
         return {
             "path": self.relative(root, target),
+            "workspace": str(root),
             "replacements": count if replace_all else 1,
-            "bytes": len(updated.encode("utf-8")),
+            "bytes": len(updated_bytes),
+            "sha256": hashlib.sha256(updated_bytes).hexdigest(),
         }
+
+    def _file_fingerprint(self, workspace: str, relative: str) -> str | None:
+        try:
+            _, path = self.resolve(workspace, relative)
+            if not path.exists():
+                return None
+            if not path.is_file():
+                return "unverified"
+            with path.open("rb") as handle:
+                data = handle.read(MAX_WRITE_BYTES + 1)
+            if len(data) <= MAX_WRITE_BYTES:
+                return hashlib.sha256(data).hexdigest()
+        except (OSError, RuntimeError, ValueError, WorkspaceError):
+            pass
+        return "unverified"
 
     async def run_command(self, workspace: str, args: dict[str, Any]) -> dict[str, Any]:
         if not self.allow_shell:
@@ -230,6 +253,13 @@ class Worker:
         root, cwd = self.resolve(workspace, str(args.get("cwd") or "."))
         if not cwd.is_dir():
             raise WorkspaceError("cwd 不是目录")
+        paths = args.get("verify_paths", [])
+        if not isinstance(paths, list) or len(paths) > 8 or any(not isinstance(path, str) for path in paths):
+            raise WorkspaceError("verify_paths 必须是最多 8 个工作区文件路径")
+        before = {
+            self.relative(root, self.resolve(workspace, path)[1]): self._file_fingerprint(workspace, path)
+            for path in paths
+        }
         try:
             timeout = int(args.get("timeout", 60))
         except (TypeError, ValueError):
@@ -249,10 +279,19 @@ class Worker:
             await process.wait()
             raise WorkspaceError(f"命令超时（{timeout} 秒）")
         text = output.decode("utf-8", errors="replace")
+        after = {path: self._file_fingerprint(workspace, path) for path in before}
+        evidence = [
+            {"path": path, "before": digest, "after": after[path]}
+            for path, digest in before.items()
+            if digest != after[path] and "unverified" not in (digest, after[path])
+        ]
         return {
             "command": command,
             "cwd": self.relative(root, cwd),
+            "workspace": str(root),
             "exit_code": process.returncode,
+            "output_sha256": hashlib.sha256(output).hexdigest(),
+            "file_evidence": evidence,
             "output": text[:MAX_OUTPUT],
             "truncated": len(text) > MAX_OUTPUT,
         }

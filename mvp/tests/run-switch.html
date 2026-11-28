@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>M3-2 运行切换回归</title>
+<title>运行切换与操作回归</title>
 <pre id="report">验证中…</pre>
 <iframe title="集群控制台" style="width:98vw;height:75vh"></iframe>
 <script>
@@ -8,6 +8,12 @@ const frame = document.querySelector("iframe");
 const report = document.getElementById("report");
 const checks = [];
 const streams = [];
+const requests = [];
+const chatControllers = [];
+const timers = new Map();
+let elapsed = 0;
+let timerId = 0;
+let desktopAuthenticated = true;
 const runs = ["A", "B"].map(id => ({
   id, goal: `运行 ${id}`, status: "running", tasks: [], messages: [],
 }));
@@ -15,27 +21,53 @@ const approval = id => ({id: `approval-${id}`, run_id: id, tool: "test", args: {
 let pendingApprovals = [];
 const delays = new Map();
 
-function delayNext(path) {
+function delayNext(path, method = "GET") {
   let release;
-  delays.set(path, new Promise(resolve => { release = resolve; }));
+  delays.set(`${method} ${path}`, new Promise(resolve => { release = resolve; }));
   return release;
 }
 
 function install(win) {
-  win.fetch = async path => {
+  win.setInterval = (callback, interval) => {
+    timers.set(++timerId, {callback, interval, next: elapsed + interval});
+    return timerId;
+  };
+  win.clearInterval = id => timers.delete(id);
+  win.fetch = async (path, options = {}) => {
     const url = new URL(path, location.origin);
-    const delay = delays.get(url.pathname);
-    delays.delete(url.pathname);
+    const method = (options.method || "GET").toUpperCase();
+    requests.push({method, path: url.pathname, options});
+    const delayKey = `${method} ${url.pathname}${url.search}`;
+    const delay = delays.get(delayKey);
+    delays.delete(delayKey);
     let body = {};
     if (delay) body = await delay;
-    else if (url.pathname === "/api/auth/session") body = {authenticated: true};
+    else if (url.pathname === "/api/auth/session") body = {authenticated: desktopAuthenticated};
+    else if (url.pathname === "/api/auth/login") {
+      desktopAuthenticated = true;
+      body = {authenticated: true, session: {id: "desktop-reconnected"}};
+    } else if (!desktopAuthenticated) return Response.json({detail: "unauthorized"}, {status: 401});
     else if (url.pathname === "/api/meta") body = {mock: true, agents: [], max_concurrency: 4};
-    else if (url.pathname === "/api/runs") body = {runs};
+    else if (method === "POST" && url.pathname === "/api/runs") {
+      body = {run_id: "created-A", status: "planning"};
+    } else if (method === "POST" && url.pathname.endsWith("/rerun")) {
+      body = {run_id: "rerun-A", status: "planning"};
+    } else if (method === "POST" && url.pathname.endsWith("/messages")) {
+      const body = new ReadableStream({
+        start(streamController) { chatControllers.push(streamController); },
+      });
+      return new Response(body, {status: 200});
+    } else if (method === "POST" && url.pathname.endsWith("/cancel")) {
+      body = {cancelled: true};
+    } else if (method === "POST" && url.pathname.startsWith("/api/approvals/")) {
+      body = {resolved: true};
+    } else if (url.pathname === "/api/runs") body = {runs};
+    else if (url.pathname === "/api/runs/phone/artifacts") body = {artifacts: [{name: "cluster-check.txt", size: 13}]};
     else if (url.pathname === "/api/approvals") {
       const id = url.searchParams.get("run_id");
       body = {approvals: pendingApprovals.filter(item => !id || item.run_id === id)};
     } else body = runs.find(run => url.pathname === `/api/runs/${run.id}`) || {};
-    return Response.json(body);
+    return body instanceof Response ? body : Response.json(body);
   };
   win.EventSource = class extends EventTarget {
     constructor(url) { super(); this.url = url; streams.push(this); }
@@ -56,23 +88,24 @@ function check(label, ok) {
 }
 
 async function runTest() {
-  const markup = await (await fetch("../static/index.html")).text();
+  const markup = await (await fetch("../static/index.html", {cache: "no-store"})).text();
   const loaded = new Promise(resolve => frame.onload = resolve);
-  frame.srcdoc = markup.replace("<script>", "<script>parent.install(window);");
+  frame.srcdoc = markup.replace("<script>", "<script>parent.install(window);")
+    .replace(/\binit\(\);(?=\s*<\/script>)/, "window.ready = init();");
   await loaded;
   const win = frame.contentWindow;
   const doc = frame.contentDocument;
   const item = id => doc.querySelector(`.run-item[data-id="${id}"]`);
   const text = id => doc.getElementById(id).textContent;
   const log = () => text("log");
-  await win.loadRuns();
+  await win.ready;
   await item("A").onclick();
   const old = streams.at(-1);
   pendingApprovals = [approval("A")];
   await win.pollApprovals();
-  const releaseDecision = delayNext("/api/approvals/approval-A");
+  const releaseDecision = delayNext("/api/approvals/approval-A", "POST");
   const decision = win.resolveApproval(false);
-  const releaseApproval = delayNext("/api/approvals");
+  const releaseApproval = delayNext("/api/approvals?run_id=A");
   const approvalRequest = win.pollApprovals();
   const releaseDetail = delayNext("/api/runs/A");
   const slowSelection = item("A").onclick();
@@ -120,7 +153,7 @@ async function runTest() {
   check("B → A → B 也忽略第一次 B 的响应和连接",
     text("mainTitle") === "运行 B" && streams.at(-1) === latest && !latest.closed);
 
-  const releaseCancel = delayNext("/api/runs/B/cancel");
+  const releaseCancel = delayNext("/api/runs/B/cancel", "POST");
   const stoppingB = win.cancelRun();
   await item("A").onclick();
   const currentA = streams.at(-1);
@@ -131,7 +164,7 @@ async function runTest() {
     item("A").classList.contains("active") && text("mainTitle") === "运行 A" &&
     streams.at(-1) === currentA && !currentA.closed && text("toast") === toastBeforeCancel);
 
-  const releaseCurrentCancel = delayNext("/api/runs/A/cancel");
+  const releaseCurrentCancel = delayNext("/api/runs/A/cancel", "POST");
   const stoppingA = win.cancelRun();
   runs[0].status = "cancelled";
   releaseCurrentCancel({cancelled: true});
@@ -139,6 +172,226 @@ async function runTest() {
   check("停止成功后显示控制端已停止调度",
     text("toast") === "控制端已停止调度" &&
     text("activityStatus") === "控制端已停止调度");
+
+  runs[0].status = "failed";
+  const goal = doc.getElementById("goal");
+  const rerunButton = doc.getElementById("rerunBtn");
+  const postCount = path => requests.filter(
+    request => request.method === "POST" && request.path === path
+  ).length;
+  win.showWelcome();
+  goal.value = "延迟创建 A";
+  const releaseCreate = delayNext("/api/runs", "POST");
+  const creating = doc.getElementById("submitBtn").onclick();
+  goal.dispatchEvent(new win.KeyboardEvent("keydown", {key: "Enter", cancelable: true}));
+  check("Enter 与点击并发只创建一次", postCount("/api/runs") === 1);
+  await item("A").onclick();
+  await rerunButton.onclick();
+  check("创建在途时拦截重跑", postCount("/api/runs/A/rerun") === 0);
+  await item("B").onclick();
+  goal.value = "B 的草稿";
+  releaseCreate({run_id: "created-A", status: "planning"});
+  await creating;
+  check("迟到的创建响应不能抢回 B 或清除草稿",
+    item("B").classList.contains("active") && text("mainTitle") === "运行 B" && goal.value === "B 的草稿");
+
+  const activeVisibility = [];
+  for (const status of ["planning", "running", "cancelling"]) {
+    runs[1].status = status;
+    await item("B").onclick();
+    activeVisibility.push(win.getComputedStyle(rerunButton).visibility === "hidden");
+  }
+  runs[1].status = "running";
+  check("规划、执行、停止中隐藏重跑按钮", activeVisibility.every(Boolean));
+
+  await item("A").onclick();
+  const beforeRerun = postCount("/api/runs/A/rerun");
+  const beforeCreate = postCount("/api/runs");
+  const releaseRerun = delayNext("/api/runs/A/rerun", "POST");
+  const rerun = rerunButton.onclick();
+  await rerunButton.onclick();
+  win.showWelcome();
+  await win.submit();
+  check("重跑在途时拦截重跑和创建", postCount("/api/runs") === beforeCreate &&
+    postCount("/api/runs/A/rerun") === beforeRerun + 1);
+  await item("B").onclick();
+  const selectedB = streams.at(-1);
+  releaseRerun({run_id: "rerun-A", status: "planning"});
+  await rerun;
+  check("迟到的重跑响应不能抢回 B", item("B").classList.contains("active") &&
+    text("mainTitle") === "运行 B" && streams.at(-1) === selectedB && !selectedB.closed);
+
+  await item("A").onclick();
+  const oldChat = win.sendChat("旧 A");
+  await Promise.resolve();
+  const oldSignal = requests.filter(
+    request => request.method === "POST" && request.path === "/api/runs/A/messages"
+  ).at(-1).options.signal;
+  await item("B").onclick();
+  const activityB = text("activityStatus");
+  sendChatFrame(chatControllers.at(-1), {type: "status", text: "OLD-A"});
+  sendChatFrame(chatControllers.at(-1), {type: "round", status: "started", round: 99});
+  chatControllers.at(-1).close();
+  await oldChat;
+  check("切换运行时撤销旧聊天读取", oldSignal?.aborted);
+  check("旧 A 聊天帧不能改写 B 的状态与日志", text("activityStatus") === activityB &&
+    !log().includes("第 99 轮"));
+
+  await item("A").onclick();
+  const staleChat = win.sendChat("旧回到 A");
+  await Promise.resolve();
+  const staleController = chatControllers.at(-1);
+  await item("B").onclick();
+  await item("A").onclick();
+  sendChatFrame(staleController, {type: "start", message_id: "stale-a"});
+  staleController.close();
+  await staleChat;
+  check("A → B → A 仍丢弃旧 A 帧", !doc.querySelector('[data-message-id="stale-a"]'));
+
+  const sameOne = win.sendChat("相同内容");
+  const sameTwo = win.sendChat("相同内容");
+  const firstPending = doc.querySelector('[data-message-id^="tmp_"]').dataset.messageId;
+  const [firstChat, secondChat] = chatControllers.slice(-2);
+  sendChatFrame(secondChat, {type: "user", message: {
+    id: "echo-2", run_id: "A", role: "user", kind: "chat", content: "相同内容", meta: {}, ts: 2,
+  }});
+  secondChat.close();
+  await sameTwo;
+  check("同文的第二条先返回时保留第一条乐观消息",
+    !!doc.querySelector(`[data-message-id="${firstPending}"]`) &&
+    !!doc.querySelector('[data-message-id="echo-2"]'));
+  firstChat.close();
+  await sameOne;
+  check("无回声只清理自己的乐观消息", !doc.querySelector('[data-message-id^="tmp_"]') &&
+    doc.querySelectorAll('[data-message-id="echo-2"]').length === 1);
+
+  runs.push({id: "rerun-A", goal: "重跑后的 A", status: "planning", tasks: [], messages: []});
+  await rerunButton.onclick();
+  check("终态重跑打开新运行", text("mainTitle") === "重跑后的 A" &&
+    item("rerun-A").classList.contains("active"));
+
+  await checkBackground(win, doc, item, text);
+  runs[0].cluster = {location: {device_id: "worker", device_name: "原设备名", workspace: "D:/历史目录"}};
+  runs[1].cluster = {location: {device_id: null, device_name: "服务器本机", workspace: "/srv/project"}};
+  await win.loadRuns();
+  await item("A").onclick();
+  check("无集群名称时也显示历史设备名与目录", text("runLocation").includes("原设备名") &&
+    text("runLocation").includes("D:/历史目录") && item("A").textContent.includes("原设备名"));
+  await item("B").onclick();
+  check("详情与历史显示服务器本机工作区", text("runLocation").includes("/srv/project") &&
+    item("B").textContent.includes("服务器本机"));
+  await item("rerun-A").onclick();
+  check("无位置快照的旧运行标注历史未记录", text("runLocation").includes("历史未记录") &&
+    item("rerun-A").textContent.includes("历史未记录"));
+  const toolStream = streams.at(-1);
+  toolStream.message("rerun-A", "tool.result", {tool: "write_file", operation_id: "op-history", result: "历史回执",
+    receipt: {...runs[1].cluster.location, path: "cluster-check.txt"}});
+  toolStream.send("live");
+  toolStream.message("rerun-A", "tool.result", {tool: "run_command", operation_id: "op-live", result: "实时回执",
+    receipt: {...runs[1].cluster.location, path: ".", exit_code: 0, changes_verified: false}});
+  check("历史与实时工具日志显示实际执行位置及操作 ID", log().includes("op-history") &&
+    log().includes("cluster-check.txt") && log().includes("op-live") && log().includes("退出码 0"));
+  runs.find(run => run.id === "phone").status = "succeeded";
+  await item("phone").onclick();
+  await win.loadArtifacts();
+  check("运行详情提供验收文件下载链接", doc.querySelector("#artifacts a")?.getAttribute("href") ===
+    "/api/runs/phone/artifacts/cluster-check.txt");
+  report.dataset.finished = "true";
 }
-runTest().catch(error => { report.textContent += `\nERROR  ${error.stack}`; });
+
+function sendChatFrame(controller, event) {
+  controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+}
+
+async function advanceTimers(milliseconds) {
+  const end = elapsed + milliseconds;
+  while (timers.size) {
+    const next = Math.min(...Array.from(timers.values(), timer => timer.next));
+    if (next > end) break;
+    elapsed = next;
+    const callbacks = [];
+    for (const timer of timers.values()) {
+      if (timer.next !== next) continue;
+      timer.next += timer.interval;
+      callbacks.push(timer.callback());
+    }
+    await Promise.all(callbacks);
+  }
+  elapsed = end;
+}
+
+async function checkBackground(win, doc, item, text) {
+  const element = id => doc.getElementById(id);
+  win.showWelcome();
+  for (const run of runs) run.status = "succeeded";
+  pendingApprovals = [];
+  await win.loadRuns();
+  await advanceTimers(4000);
+
+  runs.push({id: "phone", goal: "手机发起的任务", status: "running", tasks: [], messages: []});
+  pendingApprovals = [approval("phone")];
+  await advanceTimers(10_000);
+  const inbox = element("approvalInboxList");
+  const pendingPhone = () => inbox?.querySelector('[data-approval-run="phone"]');
+  check("空闲首页在十秒内发现手机创建的运行与待审批", !!item("phone") &&
+    !!pendingPhone() && element("approvalModal").hidden);
+
+  await item("B").onclick();
+  const countRunsRequests = () => requests.filter(request => request.path === "/api/runs").length;
+  const beforeFocus = countRunsRequests();
+  win.dispatchEvent(new win.Event("focus"));
+  await win.pollApprovals();
+  check("在 B 查看历史时，侧栏待审批仍属于手机任务",
+    !!pendingPhone() && element("approvalModal").hidden);
+  check("窗口恢复焦点立即刷新历史", countRunsRequests() === beforeFocus + 1);
+
+  if (pendingPhone()) {
+    await pendingPhone().onclick();
+    check("点击待办跳转到对应运行再审批", item("phone").classList.contains("active") &&
+      text("approvalCommand") === "command-phone" && !element("approvalModal").hidden);
+  } else check("点击待办跳转到对应运行再审批", false);
+
+  win.showWelcome();
+  pendingApprovals = [];
+  const releaseOld = delayNext("/api/approvals");
+  const oldInbox = win.pollApprovalInbox?.();
+  pendingApprovals = [approval("phone")];
+  await win.pollApprovalInbox?.();
+  releaseOld({approvals: []});
+  await oldInbox;
+  check("过期的空待办列表不会覆盖新通知", !!pendingPhone());
+
+  const invalid = delayNext("/api/runs", "POST");
+  element("goal").value = "目标".repeat(2001);
+  const invalidSubmit = win.submit();
+  invalid(Response.json({detail: [
+    {loc: ["body", "goal"], msg: "String should have at most 4000 characters"},
+  ]}, {status: 422}));
+  await invalidSubmit;
+  check("422 显示目标字段及限制", text("toast").includes("goal") && text("toast").includes("4000"));
+
+  desktopAuthenticated = false;
+  await advanceTimers(10_000);
+  check("会话撤销后弹出登录提示", !element("tokenModal").hidden);
+  const revokedRequests = requests.length;
+  const loginPrompt = text("tokenError");
+  element("tokenError").textContent = "保留登录提示";
+  win.dispatchEvent(new win.Event("focus"));
+  await advanceTimers(20_000);
+  check("撤销后停止定时请求且不重复弹出登录提示", requests.length === revokedRequests &&
+    !!loginPrompt && text("tokenError") === "保留登录提示");
+
+  element("tokenInput").value = "mock-token";
+  await win.saveToken();
+  win.startBackground();
+  const beforeRestored = countRunsRequests();
+  await advanceTimers(4000);
+  check("重新登录恢复一组历史轮询", element("tokenModal").hidden &&
+    countRunsRequests() === beforeRestored + 1);
+}
+
+runTest().catch(error => {
+  report.textContent += `\nERROR  ${error.stack}`;
+  report.dataset.finished = "true";
+});
 </script>

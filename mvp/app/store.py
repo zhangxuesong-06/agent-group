@@ -306,12 +306,13 @@ class Store:
     def update_run(self, run: RunState) -> None:
         with self._lock:
             self._conn.execute(
-                "UPDATE runs SET status=?, result=?, error=?, usage=?, updated_at=? WHERE id=?",
+                "UPDATE runs SET status=?, result=?, error=?, usage=?, cluster=?, updated_at=? WHERE id=?",
                 (
                     run.status,
                     run.result,
                     run.error,
                     self._usage_json(run),
+                    json.dumps(run.cluster or {}, ensure_ascii=False),
                     time.time(),
                     run.id,
                 ),

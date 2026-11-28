@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 import html as html_lib
 import ipaddress
 import json
@@ -536,9 +537,11 @@ async def _save_artifact(args: dict[str, Any], ctx: dict[str, Any]) -> str:
     target = Path(settings.artifact_dir) / ctx["run_id"]
     target.mkdir(parents=True, exist_ok=True)
     path = target / (name or "artifact.md")
-    path.write_text(content, encoding="utf-8")
+    content_bytes = content.encode("utf-8")
+    path.write_bytes(content_bytes)
     return json.dumps(
-        {"saved": str(path.relative_to(settings.data_dir)), "bytes": len(content.encode("utf-8"))},
+        {"saved": str(path.relative_to(settings.data_dir)), "bytes": len(content_bytes),
+         "artifact": path.name, "sha256": hashlib.sha256(content_bytes).hexdigest()},
         ensure_ascii=False,
     )
 
@@ -706,6 +709,8 @@ async def _write_file(args: dict[str, Any], ctx: dict[str, Any]) -> str:
             "path": _relative_to_workspace(settings, path),
             "bytes": len(encoded),
             "mode": "append" if append else "write",
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+            **({"hash_scope": "appended_bytes"} if append else {}),
         },
         ensure_ascii=False,
     )
@@ -738,15 +743,35 @@ async def _edit_file(args: dict[str, Any], ctx: dict[str, Any]) -> str:
     updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
     if newline == "\r\n":
         updated = updated.replace("\n", "\r\n")
-    path.write_bytes(updated.encode("utf-8"))
+    updated_bytes = updated.encode("utf-8")
+    path.write_bytes(updated_bytes)
     return json.dumps(
         {
             "path": _relative_to_workspace(settings, path),
             "replacements": count if replace_all else 1,
-            "bytes": len(updated.encode("utf-8")),
+            "bytes": len(updated_bytes),
+            "sha256": hashlib.sha256(updated_bytes).hexdigest(),
         },
         ensure_ascii=False,
     )
+
+
+def _file_fingerprint(root: Path, relative: str) -> str | None:
+    try:
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
+            return "unverified"
+        if not path.exists():
+            return None
+        if not path.is_file():
+            return "unverified"
+        with path.open("rb") as handle:
+            data = handle.read(MAX_WRITE_BYTES + 1)
+        if len(data) <= MAX_WRITE_BYTES:
+            return hashlib.sha256(data).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return "unverified"
 
 
 async def _run_command(args: dict[str, Any], ctx: dict[str, Any]) -> str:
@@ -760,6 +785,15 @@ async def _run_command(args: dict[str, Any], ctx: dict[str, Any]) -> str:
     cwd = _workspace_path(settings, args.get("cwd", "."), must_exist=True)
     if not cwd.is_dir():
         raise ValueError("cwd 不是目录")
+    workspace = settings.workspace_dir
+    relative_cwd = _relative_to_workspace(settings, cwd)
+    paths = args.get("verify_paths", [])
+    if not isinstance(paths, list) or len(paths) > 8 or any(not isinstance(path, str) for path in paths):
+        raise ValueError("verify_paths 必须是最多 8 个工作区文件路径")
+    before = {
+        _relative_to_workspace(settings, _workspace_path(settings, path)): _file_fingerprint(workspace, path)
+        for path in paths
+    }
     try:
         timeout = int(args.get("timeout", settings.shell_timeout))
     except (TypeError, ValueError):
@@ -798,11 +832,19 @@ async def _run_command(args: dict[str, Any], ctx: dict[str, Any]) -> str:
             locale.getpreferredencoding(False) or "utf-8", errors="replace"
         )
     limit = max(1000, settings.command_max_output)
+    after = {path: _file_fingerprint(workspace, path) for path in before}
+    evidence = [
+        {"path": path, "before": digest, "after": after[path]}
+        for path, digest in before.items()
+        if digest != after[path] and "unverified" not in (digest, after[path])
+    ]
     return json.dumps(
         {
             "command": command,
-            "cwd": _relative_to_workspace(settings, cwd),
+            "cwd": relative_cwd,
             "exit_code": process.returncode,
+            "output_sha256": hashlib.sha256(output).hexdigest(),
+            "file_evidence": evidence,
             "output": text[:limit],
             "truncated": len(text) > limit,
         },
@@ -967,6 +1009,10 @@ TOOLS: dict[str, Tool] = {
                     "type": "integer",
                     "description": "超时秒数，默认 60，上限 600",
                 },
+                "verify_paths": {
+                    "type": "array", "items": {"type": "string"}, "maxItems": 8,
+                    "description": "要核对变更的工作区文件，包括预计新建的文件。每个文件最多 1 MB。",
+                },
             },
             "required": ["command"],
         },
@@ -990,7 +1036,44 @@ def schemas(names: list[str]) -> list[dict[str, Any]]:
     ]
 
 
-async def call(name: str, args: dict[str, Any], ctx: dict[str, Any]) -> str:
+def _add_receipt(
+    name: str, result: str, ctx: dict[str, Any], receipt: dict[str, Any]
+) -> None:
+    if name not in REMOTE_TOOL_OPS and name != "save_artifact":
+        return
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return
+    if not isinstance(data, dict) or "error" in data:
+        return
+    if name == "save_artifact":
+        receipt.update(
+            device_id=None,
+            device_name="服务器本机",
+            workspace=str(ctx["settings"].artifact_dir / ctx["run_id"]),
+            path=data["artifact"],
+            artifact=data["artifact"],
+            sha256=data["sha256"],
+        )
+        return
+    relative_path = data.get("cwd" if name == "run_command" else "path")
+    if not isinstance(relative_path, str):
+        return
+    receipt.update(ctx.get("location") or {}, path=relative_path)
+    if data.get("workspace"):
+        receipt["workspace"] = data["workspace"]
+    for key in ("sha256", "hash_scope", "exit_code", "output_sha256", "file_evidence"):
+        if key in data:
+            receipt[key] = data[key]
+    if name == "run_command":
+        receipt["changes_verified"] = bool(data.get("file_evidence"))
+
+
+async def call(
+    name: str, args: dict[str, Any], ctx: dict[str, Any], *,
+    receipt: dict[str, Any] | None = None,
+) -> str:
     if name.startswith("mcp__"):
         manager = ctx.get("mcp")
         if manager is None:
@@ -1011,15 +1094,17 @@ async def call(name: str, args: dict[str, Any], ctx: dict[str, Any]) -> str:
                 raise ValueError("命令执行已禁用（ENABLE_SHELL=0）")
             _check_command(str(args.get("command") or ""))
         result = await remote.call(name, args)
-        if len(result) > 8000:
-            result = result[:8000] + "\n...[截断]"
-        return result
-    tool = TOOLS.get(name)
-    if tool is None:
-        raise ValueError(f"未知工具: {name}")
-    if not isinstance(args, dict):
-        raise ValueError("工具参数必须是对象")
-    result = await tool.handler(args, ctx)
+    else:
+        tool = TOOLS.get(name)
+        if tool is None:
+            raise ValueError(f"未知工具: {name}")
+        if name in REMOTE_TOOL_OPS:
+            workspace = (ctx.get("location") or {}).get("workspace")
+            if workspace and workspace != str(ctx["settings"].workspace_dir):
+                raise ValueError("服务器工作区已变更，原运行无法在新工作区继续执行工具")
+        result = await tool.handler(args, ctx)
+    if receipt is not None:
+        _add_receipt(name, result, ctx, receipt)
     if len(result) > 8000:
         result = result[:8000] + "\n...[截断]"
     return result
@@ -1032,6 +1117,7 @@ def build_context(
     task_id: str,
     mcp: Any = None,
     remote: Any = None,
+    location: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "store": store,
@@ -1040,4 +1126,5 @@ def build_context(
         "task_id": task_id,
         "mcp": mcp,
         "remote": remote,
+        "location": location,
     }

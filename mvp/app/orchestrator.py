@@ -154,6 +154,7 @@ class Orchestrator:
                 "name": device.get("name", ""),
                 "workspace": device.get("workspace", ""),
             }
+        cluster_data["location"] = self._execution_location(cluster_data)
         run = RunState(
             id=new_id("run"),
             goal=goal.strip(),
@@ -345,9 +346,17 @@ class Orchestrator:
                                 for guide in guides if guide.get("text")
                             ]
                         if planned:
-                            new_tasks = self._start_round(
-                                run_id, planned, summary_id, summary_queue
-                            )
+                            cluster = fresh.get("cluster") or {}
+                            location = cluster.get("location") or cluster.get("round_location")
+                            if (
+                                location and not location.get("device_id")
+                                and location.get("workspace") != str(self.settings.workspace_dir)
+                            ):
+                                extra = "\n\n服务器工作区已变更，请在所选工作区创建新任务。"
+                            else:
+                                new_tasks = self._start_round(
+                                    run_id, planned, summary_id, summary_queue
+                                )
                 reply = reply.rstrip() + extra
                 ack = self.store.add_message(
                     run_id, "assistant", reply, kind="chat", message_id=ack_id
@@ -405,6 +414,8 @@ class Orchestrator:
         queue: asyncio.Queue[tuple[str, Any]],
     ) -> list[TaskState]:
         run = self.store.load_run_state(run_id)
+        if not run.cluster.get("location") and not run.cluster.get("round_location"):
+            run.cluster["round_location"] = self._execution_location(run.cluster)
         round_no = max((task.round for task in run.tasks), default=0) + 1
         new_tasks = self._round_tasks_from_plan(run, planned, round_no)
         run.tasks.extend(new_tasks)
@@ -736,6 +747,7 @@ class Orchestrator:
             await self.bus.publish(
                 run.id, "round.started", {
                     "round": round_no,
+                    "location": run.cluster.get("location") or run.cluster.get("round_location"),
                     "tasks": [
                         {"id": task.id, "title": task.title,
                          "capability": task.capability, "agent": task.assignee}
@@ -1329,6 +1341,15 @@ class Orchestrator:
         provider_ids = run.cluster.get("provider_ids") or []
         return set(provider_ids) if provider_ids else None
 
+    def _execution_location(self, cluster: dict[str, Any]) -> dict[str, Any]:
+        device = cluster.get("device") or {}
+        device_id = device.get("id")
+        return {
+            "device_id": device_id,
+            "device_name": (device.get("name") or device_id) if device_id else "服务器本机",
+            "workspace": device.get("workspace") if device_id else str(self.settings.workspace_dir),
+        }
+
     def _remote_for(self, run: RunState) -> RemoteWorkspace | None:
         device = (run.cluster or {}).get("device") or {}
         if not device.get("id"):
@@ -1667,6 +1688,10 @@ class Orchestrator:
             task.id,
             mcp=self.mcp,
             remote=self._remote_for(run),
+            location=(
+                run.cluster.get("location") or run.cluster.get("round_location")
+                or self._execution_location(run.cluster)
+            ),
         )
         tool_schemas = tool_registry.schemas(agent.tools)
         if "mcp" in agent.tools and self.mcp is not None:
@@ -1760,10 +1785,12 @@ class Orchestrator:
                 for call in response.tool_calls:
                     self._check_stopping(run)
                     self._check_budget(run)
+                    operation_id = new_id("op")
+                    receipt: dict[str, Any] = {}
                     await self.bus.publish(
                         run.id,
                         "tool.called",
-                        {"tool": call.name, "args": call.arguments},
+                        {"tool": call.name, "args": call.arguments, "operation_id": operation_id},
                         task.id,
                     )
                     try:
@@ -1791,12 +1818,12 @@ class Orchestrator:
                             await self.bus.publish(
                                 run.id,
                                 "tool.rejected",
-                                {"tool": call.name, "args": call.arguments},
+                                {"tool": call.name, "args": call.arguments, "operation_id": operation_id},
                                 task.id,
                             )
                         else:
                             result = await tool_registry.call(
-                                call.name, call.arguments, ctx
+                                call.name, call.arguments, ctx, receipt=receipt,
                             )
                     except Exception as exc:  # noqa: BLE001 - tool errors are data
                         result = json.dumps(
@@ -1809,7 +1836,12 @@ class Orchestrator:
                     await self.bus.publish(
                         run.id,
                         "tool.result",
-                        {"tool": call.name, "result": result[:1500]},
+                        {
+                            "tool": call.name,
+                            "operation_id": operation_id,
+                            "result": result[:1500],
+                            **({"receipt": receipt} if receipt else {}),
+                        },
                         task.id,
                     )
                 self._save_checkpoint(

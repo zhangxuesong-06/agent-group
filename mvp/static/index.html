@@ -450,6 +450,11 @@
     font-size: 12px; text-align: left;
   }
   .side-btn:hover { border-color: #33415c; color: var(--text); }
+  .approval-inbox { flex: none; }
+  .approval-inbox summary { cursor: pointer; }
+  .approval-inbox .side-count { color: var(--warn); }
+  .approval-inbox .run-list { max-height: 140px; }
+  #runLocation { overflow-wrap: anywhere; }
   .side-btn b {
     color: var(--accent); font-weight: 600; max-width: 132px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1287,6 +1292,12 @@
       <select id="clusterSelect"></select>
       <div class="cluster-meta" id="clusterMeta"></div>
     </div>
+    <details class="side-section approval-inbox" id="approvalInbox" hidden>
+      <summary class="side-section-head" id="approvalInboxSummary">
+        <span>待审批</span><span class="side-count" id="approvalInboxCount"></span>
+      </summary>
+      <div class="run-list" id="approvalInboxList"></div>
+    </details>
     <div class="side-section" id="historySection">
       <button class="side-section-head" id="historyToggle" type="button">
         <span>任务</span>
@@ -1308,6 +1319,7 @@
         <div class="run-sub" id="runSub" hidden>
           <span id="runStatusPill" class="pill"><span class="dot s-running"></span><span>running</span></span>
           <span id="runCluster"></span>
+          <span id="runLocation"></span>
           <span id="runUsage"></span>
           <span id="runId"></span>
         </div>
@@ -1326,6 +1338,7 @@
         <div class="welcome-mark">AI</div>
         <h2>今天想让集群做什么？</h2>
         <p>选好左侧集群，描述一个目标。多模型集群会拆解任务并分派；单模型集群会直接回答。</p>
+        <button class="ghost" id="welcomeApprovals" type="button" hidden></button>
         <div class="suggestion-row">
           <button class="suggestion" data-prompt="调研一个技术方向，整理关键事实、风险和落地建议" type="button">调研技术方向</button>
           <button class="suggestion" data-prompt="分析一个产品方案，给出优先级、风险和下一步行动" type="button">分析产品方案</button>
@@ -1437,12 +1450,12 @@ const TOKEN_KEY = "ai_cluster_token";
 const state = {
   meta: null, runId: null, run: null, tasks: [], es: null, logCount: 0,
   authenticated: false, session: null, sessions: [], poll: null,
-  backgroundStarted: false,
+  authVersion: 0, backgroundTimers: [],
   runVersion: 0,
   batchId: null, batchRunning: false,
-  activeRuns: 0,
+  runsRequested: 0, runsApplied: 0,
   runs: [], runMeta: new Map(), messages: [],
-  quote: null, chatStream: null, pendingUser: [],
+  quote: null, chatControllers: new Set(), runActionInFlight: false,
   thinkingOpen: true, thinkKey: null, thinkText: "",
   resultStream: "", resultStreamActive: false,
   titleTimer: null, baseTitle: document.title, audioCtx: null,
@@ -1458,6 +1471,8 @@ const state = {
   historyCollapsed: localStorage.getItem("ai_history_collapsed") === "1",
   runtimeSettings: null, mcp: null, mcpServers: [],
   confirmResolver: null, approval: null, approvalHandled: new Set(),
+  approvalPoll: 0, approvalApplied: 0, inboxPoll: 0, inboxApplied: 0,
+  inboxApprovals: [],
   presets: [], providers: [], activeProvider: null, models: [],
   profileProviderId: null, profileEvaluation: null,
 };
@@ -1496,7 +1511,8 @@ function clearLegacyTokenCookie() {
   document.cookie = "cluster_token=; path=/; max-age=0; SameSite=Lax";
 }
 
-async function api(path, opts = {}) {
+async function api(path, opts = {}, isCurrent = () => true) {
+  const authVersion = state.authVersion;
   const headers = Object.assign(
     { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
     opts.headers || {}
@@ -1505,20 +1521,25 @@ async function api(path, opts = {}) {
   try {
     r = await fetch(path, Object.assign({}, opts, { headers }));
   } catch (e) {
-    showConnError("网络请求失败");
+    if (authVersion === state.authVersion && isCurrent()) showConnError("网络请求失败");
     throw e;
   }
+  if (authVersion !== state.authVersion) throw new Error("session changed");
   if (r.status === 401) {
-    showTokenModal("请先登录这台设备");
+    expireSession("请先登录这台设备");
     throw new Error("unauthorized");
   }
+  const body = r.status === 204 ? null : await (r.ok ? r.json() : r.json().catch(() => null));
+  if (authVersion !== state.authVersion) throw new Error("session changed");
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail || ""; } catch (e) { /* ignore */ }
-    throw new Error(detail || (await r.text()) || r.statusText);
+    let detail = body?.detail;
+    if (Array.isArray(detail)) {
+      detail = detail.map(issue => `${(issue.loc || []).slice(1).join(".")}: ${issue.msg}`).join("；");
+    }
+    throw new Error(detail || r.statusText || `HTTP ${r.status}`);
   }
-  hideConnError();
-  return r.json();
+  if (isCurrent()) hideConnError();
+  return body;
 }
 
 /* ----------------------------- sidebar ----------------------------- */
@@ -1529,29 +1550,51 @@ function statusDot(status) {
 function statusLabel(status) {
   return { draft: "分支", planning: "规划中", running: "执行中", cancelling: "停止中" }[status] || status;
 }
+
+function formatLocation(location) {
+  if (!location?.workspace) return "历史未记录";
+  return `${location.device_name || location.device_id || "服务器本机"} · ${location.workspace}`;
+}
+
+function runLocationText(run) {
+  const cluster = run.cluster || {};
+  const device = cluster.device;
+  const original = cluster.location || (device && {device_id: device.id, device_name: device.name, workspace: device.workspace});
+  if (original?.workspace || !cluster.round_location) return formatLocation(original);
+  return `历史未记录 · 专家轮 ${formatLocation(cluster.round_location)}`;
+}
+
 async function loadRuns() {
+  const request = ++state.runsRequested;
   try {
     const { runs } = await api("/api/runs");
+    if (request < state.runsApplied) return;
+    state.runsApplied = request;
     state.runs = runs;
     state.runMeta = new Map(runs.map((run) => [run.id, run]));
-    state.activeRuns = runs.filter((r) => !TERMINAL.has(r.status)).length;
+    const activeRuns = runs.filter((run) => !TERMINAL.has(run.status)).length;
     $("historyCount").textContent = runs.length
-      ? `${runs.length}${state.activeRuns ? ` · ${state.activeRuns} 进行中` : ""}`
+      ? `${runs.length}${activeRuns ? ` · ${activeRuns} 进行中` : ""}`
       : "";
     $("runList").innerHTML = runs.length ? runs.map((r) => {
       const counts = r.task_counts || {};
       const total = Object.values(counts).reduce((a, b) => a + b, 0);
       const done = counts.done || 0;
       const clusterName = r.cluster && r.cluster.name ? r.cluster.name : "";
+      const location = esc(runLocationText(r));
       return `<button class="run-item ${r.id === state.runId ? "active" : ""}" data-id="${r.id}">
         <span class="goal">${esc(r.goal)}</span>
         <span class="meta"><span>${statusDot(r.status)}${statusLabel(r.status)}${total ? ` · ${done}/${total}` : ""}${
           clusterName ? ` · ${esc(clusterName)}` : ""
         }</span><span>${fmtTime(r.created_at)}</span></span>
+        <span class="goal" title="${location}">${location}</span>
       </button>`;
     }).join("") : `<div class="empty" style="padding:16px">还没有运行记录</div>`;
     $("runList").querySelectorAll(".run-item").forEach((el) => el.onclick = () => selectRun(el.dataset.id));
-  } catch (e) { toast("加载运行列表失败"); }
+    if (state.inboxApprovals.length) renderApprovalInbox();
+  } catch (e) {
+    if (state.authenticated && request >= state.runsApplied) toast("加载运行列表失败");
+  }
 }
 
 /* ----------------------------- run view ----------------------------- */
@@ -1569,15 +1612,12 @@ function renderHeader() {
   const u = r.usage || {};
   $("runUsage").textContent = `${u.steps || 0} 步 · ${(u.tokens || 0).toLocaleString()} tokens · $${(u.cost_usd || 0).toFixed(4)}`;
   $("runId").textContent = r.id;
+  $("runLocation").textContent = runLocationText(r);
   const cluster = r.cluster || {};
   if (cluster.name) {
     const count = (cluster.provider_ids || []).length;
-    const device = cluster.device || null;
-    const deviceText = device
-      ? ` · ${device.name || device.id}${device.workspace ? ":" + device.workspace : ""}`
-      : " · 服务器本机";
     $("runCluster").textContent =
-      `${cluster.name} · ${count || 0} 个模型 · ${cluster.single_model ? "单模型模式" : "集群模式"}${deviceText}`;
+      `${cluster.name} · ${count || 0} 个模型 · ${cluster.single_model ? "单模型模式" : "集群模式"}`;
   } else {
     $("runCluster").textContent = "";
   }
@@ -1588,6 +1628,7 @@ function renderHeader() {
   $("cancelBtn").style.visibility = TERMINAL.has(r.status) ? "hidden" : "visible";
   $("cancelBtn").disabled = TERMINAL.has(r.status) || cancelling;
   $("cancelBtn").textContent = cancelling ? "正在停止…" : "■ 停止运行";
+  updateRunActionButtons();
   $("resumeBtn").style.visibility =
     r.status === "failed" || r.status === "cancelled" ? "visible" : "hidden";
 }
@@ -1807,6 +1848,13 @@ function updateComposerMode() {
   $("submitBtn").textContent = viewing ? "发送" : "发送 →";
 }
 
+function updateRunActionButtons() {
+  const rerunnable = TERMINAL.has(state.run?.status);
+  $("submitBtn").disabled = state.runActionInFlight && !state.runId;
+  $("rerunBtn").style.visibility = rerunnable ? "visible" : "hidden";
+  $("rerunBtn").disabled = !rerunnable || state.runActionInFlight;
+}
+
 function setQuote(role, content, messageId) {
   state.quote = { role, content: String(content || "").trim(), messageId };
   $("quoteLabel").textContent = `引用 @${role === "user" ? "你" : "AI"}`;
@@ -1886,12 +1934,11 @@ function chatHeaders() {
   return { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" };
 }
 
-function addPendingUser(content) {
+function addPendingUser(content, runId) {
   const id = "tmp_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
-  state.pendingUser.push({ id, content });
   state.messages.push({
     id,
-    run_id: state.runId,
+    run_id: runId,
     role: "user",
     kind: "chat",
     content,
@@ -1900,27 +1947,38 @@ function addPendingUser(content) {
   });
   renderMessagesUI();
   scrollThread(true);
+  return id;
 }
 
-function removePendingUser(content) {
-  const index = state.pendingUser.findIndex((item) => item.content === content);
+function removePendingUser(id) {
+  const index = state.messages.findIndex((message) => message.id === id);
   if (index < 0) return;
-  const [item] = state.pendingUser.splice(index, 1);
-  state.messages = state.messages.filter((message) => message.id !== item.id);
+  state.messages.splice(index, 1);
   renderMessagesUI();
 }
 
+function isCurrentRunScope(runId, version) {
+  return runId === state.runId && version === state.runVersion;
+}
+
 async function sendChat(content) {
-  addPendingUser(content);
+  const runId = state.runId;
+  const version = state.runVersion;
+  if (!runId) return;
+  const pendingId = addPendingUser(content, runId);
+  const controller = new AbortController();
+  const isCurrent = () => isCurrentRunScope(runId, version) && !controller.signal.aborted;
+  state.chatControllers.add(controller);
   try {
-    const response = await fetch(`/api/runs/${state.runId}/messages`, {
+    const response = await fetch(`/api/runs/${runId}/messages`, {
       method: "POST",
       headers: chatHeaders(),
       body: JSON.stringify({ content }),
+      signal: controller.signal,
     });
+    if (!isCurrent()) return;
     if (response.status === 401) {
-      removePendingUser(content);
-      showTokenModal("令牌不正确，请重试");
+      expireSession("请先登录这台设备");
       return;
     }
     if (!response.ok) {
@@ -1931,7 +1989,7 @@ async function sendChat(content) {
     let buffer = "";
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || !isCurrent()) break;
       buffer += decoder.decode(value, { stream: true });
       let index;
       while ((index = buffer.indexOf("\n\n")) >= 0) {
@@ -1939,19 +1997,19 @@ async function sendChat(content) {
         buffer = buffer.slice(index + 2);
         if (!chunk.startsWith("data:")) continue;
         try {
-          handleChatEvent(JSON.parse(chunk.slice(5).trim()));
+          handleChatEvent(JSON.parse(chunk.slice(5).trim()), pendingId, isCurrent);
         } catch (err) { /* ignore malformed frame */ }
       }
     }
   } catch (err) {
-    toast("对话失败：" + err.message);
+    if (isCurrent()) toast("对话失败：" + err.message);
   } finally {
-    // If the server never echoed the user message, drop the optimistic copy.
-    removePendingUser(content);
+    state.chatControllers.delete(controller);
+    if (isCurrent()) removePendingUser(pendingId);
   }
 }
 
-function handleChatEvent(event) {
+function handleChatEvent(event, pendingId, isCurrent) {
   if (event.type === "status") {
     $("activityStatus").textContent = event.text || "主理人正在处理…";
     return;
@@ -1962,9 +2020,8 @@ function handleChatEvent(event) {
       appendLog("run", "ROUND", `专家团第 ${event.round} 轮开始`);
       setThinkingOpen(true);
       resetThinking();
-      const version = state.runVersion;
       refreshRun().then(() => {
-        if (version === state.runVersion && state.runId) {
+        if (isCurrent()) {
           openStream(state.runId, (state.run && state.run.last_event_seq) || 0);
         }
       });
@@ -1972,20 +2029,9 @@ function handleChatEvent(event) {
     return;
   }
   if (event.type === "user") {
-    const index = state.pendingUser.findIndex(
-      (item) => item.content.trim() === event.message.content.trim()
-    );
-    if (index >= 0) {
-      const [pending] = state.pendingUser.splice(index, 1);
-      const existing = state.messages.findIndex(
-        (message) => message.id === pending.id
-      );
-      if (existing >= 0) state.messages[existing] = event.message;
-      else state.messages.push(event.message);
-    } else {
-      state.messages.push(event.message);
-    }
-    renderMessagesUI();
+    const index = state.messages.findIndex((message) => message.id === pendingId);
+    if (index >= 0) state.messages.splice(index, 1);
+    upsertMessage(event.message);
     scrollThread(true);
     return;
   }
@@ -2253,11 +2299,14 @@ function applyRunData(run) {
 }
 
 function enterRunView(runId) {
+  for (const controller of state.chatControllers) controller.abort();
+  state.chatControllers.clear();
   closeStream(); stopPolling();
   state.runId = runId;
   state.run = null;
   state.runVersion += 1;
-  if (runId && state.approval && state.approval.run_id !== runId) hideApproval();
+  updateRunActionButtons();
+  if (state.approval && state.approval.run_id !== runId) hideApproval();
   document.querySelectorAll(".run-item").forEach((el) =>
     el.classList.toggle("active", el.dataset.id === runId)
   );
@@ -2307,14 +2356,14 @@ function stopPolling() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
 }
 function startPolling() {
-  if (state.poll) return;
+  if (!state.authenticated || state.poll) return;
   const version = state.runVersion;
   state.poll = setInterval(() => {
     if (version === state.runVersion) refreshRun();
   }, 1500);
 }
 function openStream(runId, after) {
-  if (!runId || runId !== state.runId) return;
+  if (!state.authenticated || !runId || runId !== state.runId) return;
   closeStream(); stopPolling();
   if (!window.EventSource) { startPolling(); return; }
   let live = false;
@@ -2354,6 +2403,10 @@ function openStream(runId, after) {
 
 function logHistoricalEvent(e) {
   const p = e.payload || {};
+  if (e.type === "tool.called" || e.type === "tool.result") {
+    logToolEvent(e.type, p);
+    return;
+  }
   const tags = {
     "run.created": ["run", "RUN"],
     "run.status": ["run", "RUN"],
@@ -2369,13 +2422,35 @@ function logHistoricalEvent(e) {
     "task.failed": ["err", "FAIL"],
     "task.retried": ["err", "RETRY"],
     "agent.step": ["", "STEP"],
-    "tool.called": ["tool", "TOOL"],
-    "tool.result": ["tool", "RESULT"],
     "budget.exceeded": ["err", "BUDGET"],
   };
   const [kind, tag] = tags[e.type] || ["", String(e.type || "EVENT").toUpperCase()];
   const text = p.title || p.message || p.error || p.reason || p.status || p.tool || p.content || "";
   appendLog(kind, tag, String(text).slice(0, 180));
+}
+
+function logToolEvent(type, payload) {
+  const label = [payload.tool, payload.operation_id].filter(Boolean).join(" · ");
+  if (type === "tool.called") {
+    appendLog("tool", "TOOL", `${label} · 请求 ${JSON.stringify(payload.args || {}).slice(0, 160)}`);
+    return;
+  }
+  const parts = [label];
+  const receipt = payload.receipt;
+  if (receipt) {
+    parts.push(`执行位置 ${formatLocation(receipt)} · ${receipt.path}`);
+    if (receipt.exit_code != null) parts.push(`退出码 ${receipt.exit_code}`);
+    if (receipt.sha256) {
+      parts.push(`${receipt.hash_scope === "appended_bytes" ? "追加内容 " : ""}SHA-256 ${receipt.sha256}`);
+    }
+    if (receipt.output_sha256) parts.push(`输出 SHA-256 ${receipt.output_sha256}`);
+    if (receipt.changes_verified === false) parts.push("文件变更未核验");
+    for (const file of receipt.file_evidence || []) {
+      parts.push(`${file.path} SHA-256 ${file.before || "不存在"} → ${file.after || "不存在"}`);
+    }
+  }
+  parts.push(`结果 ${String(payload.result || "").slice(0, 240)}`);
+  appendLog("tool", "RESULT", parts.filter(Boolean).join(" · "));
 }
 
 function handleEvent(e) {
@@ -2459,10 +2534,8 @@ function handleEvent(e) {
       else streamThinkingDelta(p);
       break;
     case "tool.called":
-      appendLog("tool", "TOOL", `${p.tool}(${JSON.stringify(p.args || {}).slice(0, 160)})`);
-      break;
     case "tool.result":
-      appendLog("tool", "RESULT", (p.result || "").slice(0, 240));
+      logToolEvent(e.type, p);
       break;
     case "tool.approval_required":
       appendLog("err", "APPROVAL", `等待批准：${(p.args && p.args.command) || p.tool}`);
@@ -4391,18 +4464,17 @@ function stopApprovalAlert() {
 }
 
 async function pollApprovals() {
-  if (!state.meta) return;
-  if (state.confirmResolver) return;
-  const active =
-    (state.run && !TERMINAL.has(state.run.status)) || state.activeRuns > 0;
-  if (!active && !state.approval) return;
-  const version = state.runVersion;
   const runId = state.runId;
+  if (!state.authenticated || !runId || state.confirmResolver) return;
+  const version = state.runVersion;
+  const request = ++state.approvalPoll;
+  const isCurrent = () => isCurrentRunScope(runId, version) && request >= state.approvalApplied;
   try {
-    const data = await api(runId ? `/api/approvals?run_id=${encodeURIComponent(runId)}` : "/api/approvals");
-    if (version !== state.runVersion) return;
+    const data = await api(`/api/approvals?run_id=${encodeURIComponent(runId)}`, {}, isCurrent);
+    if (!isCurrent() || state.confirmResolver) return;
+    state.approvalApplied = request;
     const pending = (data.approvals || []).filter(
-      (item) => (!runId || item.run_id === runId) && !state.approvalHandled.has(item.id)
+      (item) => item.run_id === runId && !state.approvalHandled.has(item.id)
     );
     if (state.approval) {
       if (pending.some((item) => item.id === state.approval.id)) return;
@@ -4410,6 +4482,43 @@ async function pollApprovals() {
     }
     if (pending.length) showApproval(pending[0]);
   } catch (err) { /* backend offline: next poll retries */ }
+}
+
+async function pollApprovalInbox() {
+  if (!state.authenticated) return;
+  const request = ++state.inboxPoll;
+  const isCurrent = () => request >= state.inboxApplied;
+  try {
+    const data = await api("/api/approvals", {}, isCurrent);
+    if (!isCurrent()) return;
+    state.inboxApplied = request;
+    state.inboxApprovals = data.approvals || [];
+    renderApprovalInbox();
+  } catch (err) { /* backend offline: next poll retries */ }
+}
+
+function renderApprovalInbox() {
+  const counts = new Map();
+  const pending = state.inboxApprovals.filter(item => !state.approvalHandled.has(item.id));
+  for (const item of pending) counts.set(item.run_id, (counts.get(item.run_id) || 0) + 1);
+  $("approvalInbox").hidden = !pending.length;
+  $("approvalInboxCount").textContent = pending.length;
+  $("welcomeApprovals").hidden = !pending.length;
+  $("welcomeApprovals").textContent = `查看待审批 (${pending.length})`;
+  $("approvalInboxList").innerHTML = Array.from(counts, ([id, count]) =>
+    `<button class="run-item" type="button" data-approval-run="${esc(id)}">
+      <span class="goal">${esc(state.runMeta.get(id)?.goal || id)}</span>
+      <span class="meta">${count} 项待审批</span>
+    </button>`
+  ).join("");
+  $("approvalInboxList").querySelectorAll("[data-approval-run]").forEach(button => {
+    button.onclick = async () => {
+      const version = state.runVersion + 1;
+      const runId = button.dataset.approvalRun;
+      await selectRun(runId);
+      if (isCurrentRunScope(runId, version)) await pollApprovals();
+    };
+  });
 }
 
 function hideApproval() {
@@ -4450,6 +4559,7 @@ async function resolveApproval(approved, scope = "once") {
     });
     state.approvalHandled.add(current.id);
     if (state.approvalHandled.size > 200) state.approvalHandled.clear();
+    renderApprovalInbox();
     if (state.approval !== current) return;
     toast(
       approved
@@ -4730,13 +4840,13 @@ async function submit() {
   const raw = $("goal").value.trim();
   if (raw.length < 1) { toast("先写点内容"); $("goal").focus(); return; }
   if (state.runId && !$("runView").hidden) {
-    if (raw.length < 1) return;
     const content = quotedContent(raw);
     $("goal").value = "";
     clearQuote();
     await sendChat(content);
     return;
   }
+  if (state.runActionInFlight) return;
   const goal = quotedContent(raw);
   if (goal.length < 2) { toast("先写一个目标"); $("goal").focus(); return; }
   clearQuote();
@@ -4753,7 +4863,10 @@ async function submit() {
     max_tokens: Math.max(1000, +$("maxTokens").value || 2000000),
     deadline_sec: Math.max(10, +$("deadline").value || 3600),
   };
-  $("submitBtn").disabled = true;
+  const version = state.runVersion;
+  const isCurrent = () => version === state.runVersion;
+  state.runActionInFlight = true;
+  updateRunActionButtons();
   try {
     const { run_id } = await api("/api/runs", {
       method: "POST",
@@ -4765,7 +4878,11 @@ async function submit() {
         device_id: state.deviceId || null,
         workspace: state.deviceId ? state.workspace || null : null,
       }),
-    });
+    }, isCurrent);
+    if (!isCurrent()) {
+      loadRuns();
+      return;
+    }
     enterRunView(run_id);
     state.tasks = []; state.logCount = 0; state.messages = [];
     resetThinking(); setThinkingOpen(true);
@@ -4810,9 +4927,10 @@ async function submit() {
     loadRuns();
     $("goal").value = "";
   } catch (e) {
-    toast("启动失败：" + e.message);
+    if (isCurrent()) toast("启动失败：" + e.message);
   } finally {
-    $("submitBtn").disabled = false;
+    state.runActionInFlight = false;
+    updateRunActionButtons();
   }
 }
 
@@ -4882,14 +5000,23 @@ async function cancelRun() {
 }
 
 async function rerunRun() {
-  if (!state.runId) return;
+  const runId = state.runId;
+  if (!runId || !TERMINAL.has(state.run?.status) || state.runActionInFlight) return;
+  const version = state.runVersion;
+  const isCurrent = () => isCurrentRunScope(runId, version);
+  state.runActionInFlight = true;
+  updateRunActionButtons();
   try {
-    const { run_id } = await api(`/api/runs/${state.runId}/rerun`, { method: "POST" });
-    await loadRuns();
-    await selectRun(run_id);
+    const { run_id } = await api(`/api/runs/${runId}/rerun`, { method: "POST" }, isCurrent);
+    loadRuns();
+    if (!isCurrent()) return;
     toast("已重新启动");
+    await selectRun(run_id);
   } catch (err) {
-    toast("重跑失败：" + err.message);
+    if (isCurrent()) toast("重跑失败：" + err.message);
+  } finally {
+    state.runActionInFlight = false;
+    updateRunActionButtons();
   }
 }
 
@@ -5011,6 +5138,7 @@ async function loginWithToken(value) {
     throw new Error(body.detail || "登录失败");
   }
   state.authenticated = true;
+  state.authVersion += 1;
   state.session = body.session || null;
   return body;
 }
@@ -5057,8 +5185,9 @@ async function saveToken() {
     $("tokenInput").value = "";
     await loadMetaAndRuns();
     await loadDevices();
+    if (!state.authenticated) return;
     startBackground();
-    if (state.runId) openStream(state.runId, 0);
+    if (state.runId) await selectRun(state.runId);
     toast("已登录这台设备");
   } catch (err) {
     $("tokenError").textContent = err.message || "登录失败";
@@ -5154,6 +5283,14 @@ async function logoutDevice() {
 
 function bindUI() {
   $("submitBtn").onclick = submit;
+  $("welcomeApprovals").onclick = () => {
+    $("approvalInbox").open = true;
+    $("approvalInboxSummary").focus();
+  };
+  window.addEventListener("focus", refreshBackground);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshBackground();
+  });
   $("goal").addEventListener("keydown", (e) => {
     if (e.isComposing) return;
     if (e.key === "Enter" && !e.shiftKey) {
@@ -5392,15 +5529,37 @@ function bindUI() {
   };
 }
 
+function expireSession(message) {
+  state.authenticated = false;
+  state.authVersion += 1;
+  state.runVersion += 1;
+  state.session = null;
+  for (const timer of state.backgroundTimers) clearInterval(timer);
+  state.backgroundTimers = [];
+  closeStream();
+  stopPolling();
+  for (const controller of state.chatControllers) controller.abort();
+  state.chatControllers.clear();
+  state.inboxApprovals = [];
+  hideApproval();
+  renderApprovalInbox();
+  if ($("tokenModal").hidden) showTokenModal(message);
+}
+
+function refreshBackground() {
+  if (!state.authenticated || document.hidden) return;
+  return Promise.all([loadRuns(), pollApprovalInbox(), pollApprovals()]);
+}
+
 function startBackground() {
-  if (state.backgroundStarted) return;
-  state.backgroundStarted = true;
-  pollApprovals();
-  setInterval(pollApprovals, 2000);
-  setInterval(() => {
-    if (state.activeRuns > 0) loadRuns().catch(() => {});
-  }, 10000);
-  setInterval(() => loadDevices().catch(() => {}), 15000);
+  if (!state.authenticated || state.backgroundTimers.length) return;
+  state.backgroundTimers = [
+    setInterval(refreshBackground, 4000),
+    setInterval(() => {
+      if (!document.hidden) return loadDevices();
+    }, 15000),
+  ];
+  return refreshBackground();
 }
 
 async function init() {
