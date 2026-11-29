@@ -66,26 +66,43 @@ class ModelRouter:
         return 5.0
 
     def candidates(
-        self, capability: str, allowed_ids: set[str] | None = None
+        self,
+        capability: str,
+        allowed_ids: set[str] | None = None,
+        fallback_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         rows = self.store.get_enabled_providers()
         if allowed_ids is not None:
             rows = [provider for provider in rows if provider["id"] in allowed_ids]
         if not rows:
             return []
-        scored: list[tuple[float, dict[str, Any]]] = []
-        for provider in rows:
-            scores = parse_scores(provider.get("scores"))
-            if capability in scores and scores[capability] <= 0:
-                continue
-            score = self.score_for(provider, capability)
-            if score <= 0:
-                continue
-            scored.append((score, provider))
-        if not scored:
-            # A 0 score means "avoid", not "break the run".
-            scored = [(max(0.1, self.score_for(p, "general")), p) for p in rows]
-        scored.sort(key=lambda item: -item[0])
+        fallback_ids = fallback_ids or set()
+        primary_rows = [provider for provider in rows if provider["id"] not in fallback_ids]
+        fallback_rows = [provider for provider in rows if provider["id"] in fallback_ids]
+
+        def score_rows(
+            candidates: list[dict[str, Any]],
+        ) -> list[tuple[float, dict[str, Any]]]:
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for provider in candidates:
+                scores = parse_scores(provider.get("scores"))
+                if capability in scores and scores[capability] <= 0:
+                    continue
+                score = self.score_for(provider, capability)
+                if score <= 0:
+                    continue
+                scored.append((score, provider))
+            if not scored and candidates:
+                # A 0 score means "avoid", not "break the run".
+                scored = [
+                    (max(0.1, self.score_for(provider, "general")), provider)
+                    for provider in candidates
+                ]
+            scored.sort(key=lambda item: -item[0])
+            return scored
+
+        scored = score_rows(primary_rows)
+        scored.extend(score_rows(fallback_rows))
         return [provider for _, provider in scored]
 
     def pick(
@@ -93,10 +110,14 @@ class ModelRouter:
         capability: str,
         load: Counter[str] | dict[str, int],
         allowed_ids: set[str] | None = None,
+        fallback_ids: set[str] | None = None,
     ) -> dict[str, Any] | None:
-        candidates = self.candidates(capability, allowed_ids)
+        candidates = self.candidates(capability, allowed_ids, fallback_ids)
         if not candidates:
             return None
+        fallback_ids = fallback_ids or set()
+        primary = [provider for provider in candidates if provider["id"] not in fallback_ids]
+        candidates = primary or candidates
         return max(
             candidates,
             key=lambda p: self.score_for(p, capability) - 0.8 * load.get(p["id"], 0),

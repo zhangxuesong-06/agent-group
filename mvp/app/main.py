@@ -1174,20 +1174,40 @@ async def list_clusters() -> dict:
 async def save_cluster(body: ClusterInput) -> dict:
     if body.id and store.get_cluster(body.id) is None:
         raise HTTPException(status_code=404, detail="cluster not found")
-    provider_ids = [
-        provider_id
-        for provider_id in body.provider_ids
-        if store.get_provider(provider_id) is not None
-    ]
+    provider_ids = list(dict.fromkeys(body.provider_ids))
     if not provider_ids:
         raise HTTPException(status_code=400, detail="集群至少需要一个现有模型")
+    missing_providers = [
+        provider_id for provider_id in provider_ids
+        if store.get_provider(provider_id) is None
+    ]
+    if missing_providers:
+        raise HTTPException(status_code=400, detail="集群包含不存在的模型")
+    fallback_provider_ids = list(dict.fromkeys(body.fallback_provider_ids))
+    if any(store.get_provider(provider_id) is None for provider_id in fallback_provider_ids):
+        raise HTTPException(status_code=400, detail="备选模型不存在")
+    agent_ids = list(dict.fromkeys(body.agent_ids))
+    if any(registry.get(agent_id) is None for agent_id in agent_ids):
+        raise HTTPException(status_code=400, detail="集群成员 Agent 不存在")
+    tool_allowlist = list(dict.fromkeys(body.tool_allowlist))
+    if any(
+        tool_name not in tools.TOOLS and not tool_name.startswith("mcp__")
+        for tool_name in tool_allowlist
+    ):
+        raise HTTPException(status_code=400, detail="集群包含未知工具")
     planner_id = body.planner_id if body.planner_id in provider_ids else provider_ids[0]
     cluster = store.save_cluster(
         {
             "id": body.id,
             "name": body.name,
             "provider_ids": provider_ids,
+            "fallback_provider_ids": [
+                provider_id for provider_id in fallback_provider_ids
+                if provider_id not in provider_ids
+            ],
             "planner_id": planner_id,
+            "agent_ids": agent_ids,
+            "tool_allowlist": tool_allowlist,
             "is_default": body.is_default,
         }
     )

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .models import AgentSpec
 
 
@@ -131,16 +133,34 @@ class AgentRegistry:
     def get(self, agent_id: str) -> AgentSpec | None:
         return self._agents.get(agent_id)
 
-    def candidates(self, capability: str) -> list[AgentSpec]:
+    def candidates(
+        self, capability: str, allowed_ids: set[str] | None = None
+    ) -> list[AgentSpec]:
         matched = [a for a in self._agents.values() if capability in a.capabilities]
+        if allowed_ids is not None:
+            matched = [agent for agent in matched if agent.id in allowed_ids]
         if matched:
             return matched
+        if allowed_ids is not None:
+            return []
         fallback = self._agents.get("generalist")
         return [fallback] if fallback else []
 
-    def pick(self, capability: str, load: dict[str, int]) -> AgentSpec | None:
+    def pick(
+        self,
+        capability: str,
+        load: dict[str, int],
+        allowed_ids: set[str] | None = None,
+        allowed_tools: set[str] | None = None,
+    ) -> AgentSpec | None:
         """Capability match + least loaded. Swap for a weighted policy later."""
-        candidates = self.candidates(capability)
+        candidates = self.candidates(capability, allowed_ids)
         if not candidates:
             return None
-        return min(candidates, key=lambda a: load.get(a.id, 0))
+        selected = min(candidates, key=lambda a: load.get(a.id, 0))
+        if allowed_tools is None:
+            return selected
+        return replace(
+            selected,
+            tools=[tool for tool in selected.tools if tool in allowed_tools],
+        )

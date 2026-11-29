@@ -26,6 +26,7 @@ from .models import (
     Budget,
     LLMResponse,
     PlanOutput,
+    PlannedTask,
     RunState,
     TaskState,
     ToolCall,
@@ -560,30 +561,11 @@ class Orchestrator:
             action = "reply"
         planned: list[dict[str, Any]] = []
         for item in (planned_raw or [])[:5]:
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title") or "").strip()[:120]
-            instruction = str(item.get("instruction") or "").strip()
-            capability = str(item.get("capability") or "general").strip()
+            normalized = self._normalize_plan_item(item, capabilities)
+            instruction = normalized["instruction"]
             if not instruction:
                 continue
-            if capability not in capabilities:
-                capability = "general"
-            depends_on = item.get("depends_on") or []
-            if not isinstance(depends_on, list):
-                depends_on = []
-            planned.append(
-                {
-                    "title": title or instruction[:40],
-                    "instruction": instruction,
-                    "capability": capability,
-                    "depends_on": [
-                        int(index)
-                        for index in depends_on
-                        if isinstance(index, (int, float))
-                    ],
-                }
-            )
+            planned.append(normalized)
         guides: list[dict[str, str]] = []
         for item in guides_raw or []:
             if not isinstance(item, dict) or not item.get("text"):
@@ -639,6 +621,18 @@ class Orchestrator:
                                             "type": "array",
                                             "items": {"type": "integer"},
                                         },
+                                        "inputs": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                        "outputs": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                        "completion_criteria": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
                                     },
                                     "required": ["title", "instruction"],
                                 },
@@ -679,16 +673,85 @@ class Orchestrator:
     def _round_tasks_from_plan(
         self, run: RunState, planned: list[dict[str, Any]], round_no: int
     ) -> list[TaskState]:
+        return self._task_states_from_plan(run, planned, round_no)
+
+    @staticmethod
+    def _normalize_plan_item(
+        item: Any, capabilities: set[str] | None = None
+    ) -> dict[str, Any]:
+        if isinstance(item, PlannedTask):
+            data = item.model_dump()
+        elif isinstance(item, TaskState):
+            data = {
+                "title": item.title,
+                "instruction": item.instruction,
+                "capability": item.capability,
+                "depends_on": list(item.depends_on),
+                "inputs": list(item.inputs),
+                "outputs": list(item.outputs),
+                "completion_criteria": list(item.completion_criteria),
+            }
+        elif isinstance(item, dict):
+            data = item
+        else:
+            return {
+                "title": "",
+                "instruction": "",
+                "capability": "general",
+                "depends_on": [],
+                "inputs": [],
+                "outputs": [],
+                "completion_criteria": [],
+            }
+
+        def strings(name: str, limit: int) -> list[str]:
+            raw = data.get(name) or []
+            if not isinstance(raw, list):
+                return []
+            return [str(value).strip()[:400] for value in raw if str(value).strip()][
+                :limit
+            ]
+
+        raw_dependencies = data.get("depends_on") or []
+        if not isinstance(raw_dependencies, list):
+            raw_dependencies = []
+        dependencies = [
+            int(value)
+            for value in raw_dependencies
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and int(value) == value
+        ][:12]
+        capability = str(data.get("capability") or "general").strip()[:40]
+        if capabilities is not None and capability not in capabilities:
+            capability = "general"
+        instruction = str(data.get("instruction") or "").strip()[:4000]
+        title = str(data.get("title") or "").strip()[:120] or instruction[:40]
+        return {
+            "title": title,
+            "instruction": instruction,
+            "capability": capability,
+            "depends_on": dependencies,
+            "inputs": strings("inputs", 20),
+            "outputs": strings("outputs", 20),
+            "completion_criteria": strings("completion_criteria", 12),
+        }
+
+    def _task_states_from_plan(
+        self, run: RunState, planned: list[Any], round_no: int
+    ) -> list[TaskState]:
         base_order = max((task.order for task in run.tasks), default=-1) + 1
         id_by_index: dict[int, str] = {}
         tasks: list[TaskState] = []
         for index, item in enumerate(planned):
+            normalized = self._normalize_plan_item(item)
             task_id = new_id("task")
             id_by_index[index] = task_id
             dependencies = [
                 id_by_index[i]
-                for i in item.get("depends_on", [])
                 if i in id_by_index
+                else f"plan-index:{i}"
+                for i in normalized["depends_on"]
             ]
             tasks.append(
                 TaskState(
@@ -696,10 +759,13 @@ class Orchestrator:
                     run_id=run.id,
                     order=base_order + index,
                     round=round_no,
-                    title=item["title"][:120],
-                    instruction=item["instruction"],
-                    capability=item["capability"],
+                    title=normalized["title"],
+                    instruction=normalized["instruction"],
+                    capability=normalized["capability"],
                     depends_on=dependencies,
+                    inputs=normalized["inputs"],
+                    outputs=normalized["outputs"],
+                    completion_criteria=normalized["completion_criteria"],
                 )
             )
         return tasks
@@ -1220,23 +1286,11 @@ class Orchestrator:
             if not planned:
                 planned = self._heuristic_plan(run.goal)
 
-        tasks: list[TaskState] = []
-        id_by_index: dict[int, str] = {}
-        for index, item in enumerate(planned):
-            task_id = new_id("task")
-            id_by_index[index] = task_id
-            deps = [id_by_index[i] for i in item.depends_on if i in id_by_index]
-            tasks.append(
-                TaskState(
-                    id=task_id,
-                    run_id=run.id,
-                    order=index,
-                    title=item.title.strip()[:120] or f"任务 {index + 1}",
-                    instruction=item.instruction.strip() or run.goal,
-                    capability=item.capability,
-                    depends_on=deps,
-                )
-            )
+        tasks = self._task_states_from_plan(run, planned, round_no=1)
+        for index, task in enumerate(tasks):
+            task.order = index
+            task.instruction = task.instruction or run.goal
+            task.title = task.title or f"任务 {index + 1}"
         if not tasks:
             raise ValueError("规划器未产出任何任务")
         return tasks
@@ -1246,14 +1300,23 @@ class Orchestrator:
         run: RunState,
         provider_id: str | None,
     ) -> list[Any]:
-        capabilities = sorted({c for a in self.registry.all() for c in a.capabilities})
+        allowed_agents = self._agent_ids(run)
+        capabilities = sorted({
+            capability
+            for agent in self.registry.all()
+            if allowed_agents is None or agent.id in allowed_agents
+            for capability in agent.capabilities
+        })
         prompt = (
             "你是多 Agent 集群的规划器。把用户目标拆成 2-6 个有依赖关系的任务。\n"
             f"每个任务的 capability 必须从 {capabilities} 中选择。\n"
-            "depends_on 是任务在数组中的下标，只能引用前面的任务。\n"
+            "depends_on 是任务在数组中的下标。必须避免自依赖、缺失依赖和环形依赖。\n"
+            "inputs 写明任务需要的上游清单或授权工作区，outputs 写明交付物，"
+            "completion_criteria 写明可核对的完成条件。\n"
             "每个任务应能被单个 Agent 在 6 步内完成。\n"
             '只输出 JSON，不要解释：{"tasks":[{"title":"...","instruction":"...",'
-            '"capability":"research","depends_on":[]}]}\n\n'
+            '"capability":"research","depends_on":[],"inputs":[],"outputs":[],'
+            '"completion_criteria":[]}]}\n\n'
             f"用户目标：{run.goal}"
         )
         pump = _DeltaPump(self.bus, run.id, None, "规划器", 0, "thinking")
@@ -1278,14 +1341,84 @@ class Orchestrator:
             raise ValueError("规划结果不是 JSON")
         data = json.loads(raw[start : end + 1])
         output = PlanOutput.model_validate(data)
-        # Drop invalid forward/self references instead of failing the whole run.
-        for i, task in enumerate(output.tasks):
-            task.depends_on = sorted({d for d in task.depends_on if 0 <= d < i})
         return output.tasks
 
     @staticmethod
     def _heuristic_plan(goal: str) -> list[Any]:
-        from .models import PlannedTask
+        if "调研" in goal and any(key in goal for key in ("引用", "来源", "文献")):
+            return [
+                PlannedTask(
+                    title="资料调研 A",
+                    instruction=f"独立收集与「{goal}」相关的第一组事实和来源。",
+                    capability="research",
+                    inputs=["用户目标"],
+                    outputs=["调研事实 A"],
+                    completion_criteria=["每条事实都附来源或明确标记待确认"],
+                ),
+                PlannedTask(
+                    title="资料调研 B",
+                    instruction=f"从另一组来源独立核对「{goal}」相关事实。",
+                    capability="research",
+                    inputs=["用户目标"],
+                    outputs=["调研事实 B"],
+                    completion_criteria=["记录来源、时间和可能冲突"],
+                ),
+                PlannedTask(
+                    title="调研汇总",
+                    instruction="合并两组调研结果，整理事实、来源和冲突。",
+                    capability="analysis",
+                    depends_on=[0, 1],
+                    inputs=["调研事实 A", "调研事实 B"],
+                    outputs=["调研汇总"],
+                    completion_criteria=["保留来源并标出冲突"],
+                ),
+                PlannedTask(
+                    title="引用核查",
+                    instruction="逐项核查汇总中的引用是否支持对应事实。",
+                    capability="review",
+                    depends_on=[2],
+                    inputs=["调研汇总"],
+                    outputs=["引用核查结论"],
+                    completion_criteria=["逐项给出通过、冲突或待确认"],
+                ),
+            ]
+        if "盘点" in goal and any(key in goal for key in ("目录", "清单", "文件")):
+            return [
+                PlannedTask(
+                    title="目录盘点 A",
+                    instruction="盘点第一个目标目录，记录文件路径、类型和大小。",
+                    capability="research",
+                    inputs=["第一个目标目录"],
+                    outputs=["目录清单 A"],
+                    completion_criteria=["清单覆盖目录内可读文件"],
+                ),
+                PlannedTask(
+                    title="目录盘点 B",
+                    instruction="盘点第二个目标目录，记录文件路径、类型和大小。",
+                    capability="research",
+                    inputs=["第二个目标目录"],
+                    outputs=["目录清单 B"],
+                    completion_criteria=["清单覆盖目录内可读文件"],
+                ),
+                PlannedTask(
+                    title="清单合并",
+                    instruction="合并两份目录清单并标出重复项和差异。",
+                    capability="analysis",
+                    depends_on=[0, 1],
+                    inputs=["目录清单 A", "目录清单 B"],
+                    outputs=["合并清单"],
+                    completion_criteria=["每个输入项都能追溯到来源清单"],
+                ),
+                PlannedTask(
+                    title="清单核对",
+                    instruction="抽查合并清单并核对关键条目。",
+                    capability="review",
+                    depends_on=[2],
+                    inputs=["合并清单"],
+                    outputs=["清单核对结论"],
+                    completion_criteria=["记录抽查范围和异常项"],
+                ),
+            ]
 
         wants_code = any(
             key in goal for key in ("代码", "开发", "实现", "插件", "程序", "脚本", "工程", "API")
@@ -1340,8 +1473,113 @@ class Orchestrator:
 
     @staticmethod
     def _allowed_ids(run: RunState) -> set[str] | None:
-        provider_ids = run.cluster.get("provider_ids") or []
+        provider_ids = list(run.cluster.get("provider_ids") or [])
+        provider_ids.extend(
+            provider_id
+            for provider_id in (run.cluster.get("fallback_provider_ids") or [])
+            if provider_id not in provider_ids
+        )
         return set(provider_ids) if provider_ids else None
+
+    @staticmethod
+    def _fallback_ids(run: RunState) -> set[str]:
+        return set(run.cluster.get("fallback_provider_ids") or [])
+
+    @staticmethod
+    def _agent_ids(run: RunState) -> set[str] | None:
+        agent_ids = run.cluster.get("agent_ids") or []
+        return set(agent_ids) if agent_ids else None
+
+    @staticmethod
+    def _tool_allowlist(run: RunState) -> set[str] | None:
+        tool_allowlist = run.cluster.get("tool_allowlist") or []
+        return set(tool_allowlist) if tool_allowlist else None
+
+    @staticmethod
+    def _dependency_error(run: RunState) -> str | None:
+        task_by_id = {task.id: task for task in run.tasks}
+        for task in run.tasks:
+            if task.id in task.depends_on:
+                return f"任务「{task.title}」存在自依赖"
+            missing = [dependency for dependency in task.depends_on if dependency not in task_by_id]
+            if missing:
+                return f"任务「{task.title}」存在缺失依赖: {', '.join(missing)}"
+
+        visiting: set[str] = set()
+        visited: set[str] = set()
+        path: list[str] = []
+
+        def visit(task_id: str) -> str | None:
+            if task_id in visiting:
+                start = path.index(task_id)
+                cycle = path[start:] + [task_id]
+                return "环形依赖: " + " -> ".join(cycle)
+            if task_id in visited:
+                return None
+            visiting.add(task_id)
+            path.append(task_id)
+            for dependency in task_by_id[task_id].depends_on:
+                error = visit(dependency)
+                if error:
+                    return error
+            path.pop()
+            visiting.remove(task_id)
+            visited.add(task_id)
+            return None
+
+        for task in run.tasks:
+            error = visit(task.id)
+            if error:
+                return error
+        return None
+
+    @staticmethod
+    def _artifact_name(output: str) -> str | None:
+        value = output.strip()
+        if value.startswith("artifact:"):
+            return value[9:].strip() or None
+        if "." in value.rsplit("/", 1)[-1]:
+            return value
+        return None
+
+    def _validate_completed_deliveries(self, run: RunState) -> str | None:
+        for task in run.tasks:
+            if task.status != "done":
+                continue
+            if task.validation_status == "failed":
+                task.status = "failed"
+                task.error = task.error or "验收失败"
+                self.store.update_task(task)
+                return f"{task.title}: {task.error}"
+
+            required = [
+                name
+                for name in (self._artifact_name(output) for output in task.outputs)
+                if name
+            ]
+            if not required:
+                continue
+            available = {
+                str(item.get("artifact") or item.get("name") or item.get("path"))
+                for item in task.artifacts
+                if isinstance(item, dict)
+            }
+            missing = [name for name in required if name not in available]
+            if missing:
+                task.validation_status = "failed"
+                task.validation_details = {"missing_artifacts": missing}
+                task.status = "failed"
+                task.error = "验收失败：缺少产物引用 " + ", ".join(missing)
+                self.store.update_task(task)
+                return f"{task.title}: {task.error}"
+            if task.validation_status == "pending":
+                task.validation_status = "passed"
+                task.validation_details = {
+                    "artifacts": required,
+                    "criteria": list(task.completion_criteria),
+                }
+                self.store.update_task(task)
+        return None
 
     def _execution_location(self, cluster: dict[str, Any]) -> dict[str, Any]:
         device = cluster.get("device") or {}
@@ -1365,10 +1603,27 @@ class Orchestrator:
     async def _schedule(self, run: RunState) -> None:
         running: dict[asyncio.Task[Any], TaskState] = {}
         allowed_ids = self._allowed_ids(run)
+        fallback_ids = self._fallback_ids(run)
+        agent_ids = self._agent_ids(run)
+        tool_allowlist = self._tool_allowlist(run)
+        dependency_error = self._dependency_error(run)
+        blocked_titles: list[str] = []
+        if dependency_error:
+            run.error = dependency_error
+            await self.bus.publish(
+                run.id, "run.validation_failed", {"error": dependency_error}
+            )
 
         while True:
             self._check_stopping(run)
             if run.error:
+                break
+            delivery_error = self._validate_completed_deliveries(run)
+            if delivery_error:
+                run.error = delivery_error
+                await self.bus.publish(
+                    run.id, "run.validation_failed", {"error": delivery_error}
+                )
                 break
             if time.time() > run.deadline_at:
                 run.error = "超过运行截止时间"
@@ -1376,6 +1631,26 @@ class Orchestrator:
                 break
 
             done_ids = {t.id for t in run.tasks if t.status == "done"}
+            failed_ids = {
+                t.id for t in run.tasks if t.status in ("failed", "skipped")
+            }
+            blocked = [
+                task
+                for task in run.tasks
+                if task.status == "pending"
+                and any(dependency in failed_ids for dependency in task.depends_on)
+            ]
+            for task in blocked:
+                task.status = "skipped"
+                task.error = "上游任务失败或验收未通过"
+                self.store.update_task(task)
+                blocked_titles.append(task.title)
+                await self.bus.publish(
+                    run.id,
+                    "task.blocked",
+                    {"error": task.error, "depends_on": task.depends_on},
+                    task.id,
+                )
             ready = [
                 t
                 for t in run.tasks
@@ -1397,15 +1672,27 @@ class Orchestrator:
                 self._check_stopping(run)
                 if len(running) >= self.settings.max_concurrency:
                     break
-                agent = self.registry.pick(task.capability, load)
+                agent = self.registry.pick(
+                    task.capability,
+                    load,
+                    allowed_ids=agent_ids,
+                    allowed_tools=tool_allowlist,
+                )
                 if agent is None:
                     task.status = "failed"
                     task.error = f"没有可用 Agent 能处理能力: {task.capability}"
                     task.finished_at = now()
+                    run.error = task.error
                     self.store.update_task(task)
                     await self.bus.publish(run.id, "task.failed", {"error": task.error}, task.id)
-                    continue
-                model = self.router.pick(task.capability, model_load, allowed_ids)
+                    break
+                previous_model_id = task.model_id
+                model = self.router.pick(
+                    task.capability,
+                    model_load,
+                    allowed_ids,
+                    fallback_ids,
+                )
                 if model is not None:
                     task.model_id = model["id"]
                     task.model_name = f"{model['name']} · {model['model']}"
@@ -1416,6 +1703,18 @@ class Orchestrator:
                 task.assignee = agent.id
                 task.status = "ready"
                 load[agent.id] += 1
+                if previous_model_id and model and previous_model_id != model["id"]:
+                    await self.bus.publish(
+                        run.id,
+                        "model.rerouted",
+                        {
+                            "from_model": previous_model_id,
+                            "to_model": model["id"],
+                            "reason": "原模型已不可用，按当前集群配置改派",
+                            "attempt": task.attempts + 1,
+                        },
+                        task.id,
+                    )
                 await self.bus.publish(
                     run.id,
                     "task.ready",
@@ -1451,6 +1750,11 @@ class Orchestrator:
                         t.status = "skipped"
                         t.error = "依赖失败或调度死锁"
                         self.store.update_task(t)
+                if blocked_titles and not run.error:
+                    run.error = (
+                        "上游任务失败，无法继续: "
+                        + "、".join(blocked_titles)
+                    )
                 break
 
             done, _ = await asyncio.wait(
@@ -1478,6 +1782,8 @@ class Orchestrator:
                 task.status = "skipped"
                 task.error = run.error or "上游任务失败或运行已终止"
                 self.store.update_task(task)
+        if blocked_titles and not run.error:
+            run.error = "上游任务失败，无法继续: " + "、".join(blocked_titles)
 
     # ------------------------------------------------------------------
     # Execution
@@ -1558,7 +1864,11 @@ class Orchestrator:
         # Prefer the model chosen by the router, then fall back to the next
         # best model if the first one times out or is temporarily unavailable.
         allowed_ids = self._allowed_ids(run)
-        candidates = self.router.candidates(task.capability, allowed_ids)
+        candidates = self.router.candidates(
+            task.capability,
+            allowed_ids,
+            self._fallback_ids(run),
+        )
         if allowed_ids is not None and not candidates:
             task.status = "failed"
             task.error = "集群内没有可用模型"
@@ -1585,6 +1895,7 @@ class Orchestrator:
                 task.id,
             )
             last_error: Exception | None = None
+            previous_model_id = task.model_id
             for index, model in enumerate(attempts):
                 task.attempts += 1
                 if model is not None:
@@ -1604,6 +1915,20 @@ class Orchestrator:
                         },
                         task.id,
                     )
+                    if model is not None and previous_model_id != model["id"]:
+                        await self.bus.publish(
+                            run.id,
+                            "model.rerouted",
+                            {
+                                "from_model": previous_model_id,
+                                "to_model": model["id"],
+                                "reason": str(last_error or "上一模型失败")[:500],
+                                "attempt": task.attempts,
+                            },
+                            task.id,
+                        )
+                if model is not None:
+                    previous_model_id = model["id"]
                 try:
                     self._check_stopping(run)
                     await self._agent_loop(
@@ -1906,7 +2231,7 @@ class Orchestrator:
     @staticmethod
     def _needs_operation_record(call: ToolCall, remote: RemoteWorkspace | None) -> bool:
         return (
-            call.name == "run_command" or call.name.startswith("mcp__")
+            call.name in ("run_command", "save_artifact") or call.name.startswith("mcp__")
             or (remote is not None and call.name in REMOTE_MUTATIONS)
         )
 
@@ -1962,7 +2287,8 @@ class Orchestrator:
                     result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
             if entry is not None and entry["status"] != "confirmed":
                 entry.update(status="confirmed", result=result, receipt=receipt)
-                self.store.update_task(task)
+            self._record_task_artifact(task, receipt)
+            self.store.update_task(task)
             observations.append((call.name, call.arguments, result))
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
             await self.bus.publish(
@@ -1971,6 +2297,44 @@ class Orchestrator:
                     **({"receipt": receipt} if receipt else {}),
                 }, task.id,
             )
+
+    @staticmethod
+    def _record_task_artifact(task: TaskState, receipt: dict[str, Any]) -> None:
+        if not receipt or not any(
+            receipt.get(name) for name in ("artifact", "name", "path")
+        ):
+            return
+        artifact = {
+            key: value
+            for key, value in receipt.items()
+            if key
+            in {
+                "artifact",
+                "name",
+                "path",
+                "workspace",
+                "device_id",
+                "device_name",
+                "sha256",
+                "hash_scope",
+                "output_sha256",
+                "changes_verified",
+            }
+        }
+        identity = (
+            artifact.get("artifact") or artifact.get("name") or artifact.get("path"),
+            artifact.get("sha256") or artifact.get("output_sha256"),
+        )
+        for existing in task.artifacts:
+            if not isinstance(existing, dict):
+                continue
+            existing_identity = (
+                existing.get("artifact") or existing.get("name") or existing.get("path"),
+                existing.get("sha256") or existing.get("output_sha256"),
+            )
+            if existing_identity == identity:
+                return
+        task.artifacts.append(artifact)
 
     async def _recorded_tool_result(
         self, run: RunState, task: TaskState, ctx: dict[str, Any], call: ToolCall,
@@ -2254,8 +2618,51 @@ class Orchestrator:
         parts = []
         for dep_id in task.depends_on:
             dep = next((t for t in run.tasks if t.id == dep_id), None)
-            if dep and dep.status == "done" and dep.result:
-                parts.append(f"### {dep.title}\n{dep.result[:1200]}")
+            if dep is None:
+                continue
+            if dep.status == "done":
+                section = [f"### {dep.title}", dep.result[:1200] or "（无文字结果）"]
+                if dep.artifacts:
+                    references = []
+                    for artifact in dep.artifacts[:12]:
+                        if not isinstance(artifact, dict):
+                            continue
+                        label = (
+                            artifact.get("artifact")
+                            or artifact.get("name")
+                            or artifact.get("path")
+                            or "未命名产物"
+                        )
+                        detail = artifact.get("sha256") or artifact.get("workspace")
+                        references.append(
+                            f"- {label}" + (f"（{detail}）" if detail else "")
+                        )
+                    if references:
+                        section.append("产物引用：\n" + "\n".join(references))
+                if dep.inputs:
+                    section.append("输入： " + "、".join(dep.inputs))
+                if dep.outputs:
+                    section.append("交付物： " + "、".join(dep.outputs))
+                if dep.completion_criteria:
+                    section.append(
+                        "完成条件： " + "；".join(dep.completion_criteria)
+                    )
+                section.append(
+                    "验收状态： "
+                    + dep.validation_status
+                    + (
+                        " "
+                        + json.dumps(dep.validation_details, ensure_ascii=False)
+                        if dep.validation_details
+                        else ""
+                    )
+                )
+                parts.append("\n".join(section))
+            elif dep.status in ("failed", "skipped"):
+                parts.append(
+                    f"### {dep.title}\n上游状态：{dep.status}。"
+                    f"原因：{dep.error or '未提供'}"
+                )
         return "\n\n".join(parts)
 
     @staticmethod

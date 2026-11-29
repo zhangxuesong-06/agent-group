@@ -45,7 +45,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     tokens       INTEGER NOT NULL DEFAULT 0,
     started_at   REAL,
     finished_at  REAL,
-    checkpoint   TEXT NOT NULL DEFAULT ''
+    checkpoint   TEXT NOT NULL DEFAULT '',
+    inputs       TEXT NOT NULL DEFAULT '[]',
+    outputs      TEXT NOT NULL DEFAULT '[]',
+    artifacts    TEXT NOT NULL DEFAULT '[]',
+    completion_criteria TEXT NOT NULL DEFAULT '[]',
+    validation_status TEXT NOT NULL DEFAULT 'pending',
+    validation_details TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, ord);
 
@@ -119,7 +125,10 @@ CREATE TABLE IF NOT EXISTS clusters (
     id           TEXT PRIMARY KEY,
     name         TEXT NOT NULL,
     provider_ids TEXT NOT NULL DEFAULT '[]',
+    fallback_provider_ids TEXT NOT NULL DEFAULT '[]',
     planner_id   TEXT NOT NULL DEFAULT '',
+    agent_ids    TEXT NOT NULL DEFAULT '[]',
+    tool_allowlist TEXT NOT NULL DEFAULT '[]',
     is_default   INTEGER NOT NULL DEFAULT 0,
     created_at   REAL NOT NULL,
     updated_at   REAL NOT NULL
@@ -189,6 +198,8 @@ class Store:
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._migrate_providers()
+            self._migrate_clusters()
+            self._migrate_tasks()
             self._backfill_messages()
             self._conn.commit()
 
@@ -292,6 +303,33 @@ class Store:
                     "UPDATE providers SET is_active=1, is_default=1 WHERE id=?",
                     (first["id"],),
                 )
+
+    def _migrate_clusters(self) -> None:
+        columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(clusters)")
+        }
+        for name, ddl in (
+            ("fallback_provider_ids", "TEXT NOT NULL DEFAULT '[]'"),
+            ("agent_ids", "TEXT NOT NULL DEFAULT '[]'"),
+            ("tool_allowlist", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if name not in columns:
+                self._conn.execute(f"ALTER TABLE clusters ADD COLUMN {name} {ddl}")
+
+    def _migrate_tasks(self) -> None:
+        columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        for name, ddl in (
+            ("inputs", "TEXT NOT NULL DEFAULT '[]'"),
+            ("outputs", "TEXT NOT NULL DEFAULT '[]'"),
+            ("artifacts", "TEXT NOT NULL DEFAULT '[]'"),
+            ("completion_criteria", "TEXT NOT NULL DEFAULT '[]'"),
+            ("validation_status", "TEXT NOT NULL DEFAULT 'pending'"),
+            ("validation_details", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if name not in columns:
+                self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -488,6 +526,12 @@ class Store:
                     capability=item["capability"],
                     round=int(item.get("round") or 1),
                     depends_on=list(item.get("depends_on") or []),
+                    inputs=list(item.get("inputs") or []),
+                    outputs=list(item.get("outputs") or []),
+                    artifacts=list(item.get("artifacts") or []),
+                    completion_criteria=list(item.get("completion_criteria") or []),
+                    validation_status=str(item.get("validation_status") or "pending"),
+                    validation_details=dict(item.get("validation_details") or {}),
                     status=item["status"],
                     assignee=item.get("assignee"),
                     model_id=item.get("model_id"),
@@ -725,10 +769,11 @@ class Store:
 
     def _cluster_row(self, row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
-        try:
-            item["provider_ids"] = json.loads(item.get("provider_ids") or "[]")
-        except json.JSONDecodeError:
-            item["provider_ids"] = []
+        for name in ("provider_ids", "fallback_provider_ids", "agent_ids", "tool_allowlist"):
+            try:
+                item[name] = json.loads(item.get(name) or "[]")
+            except json.JSONDecodeError:
+                item[name] = []
         item["is_default"] = bool(item.get("is_default"))
         return item
 
@@ -757,6 +802,12 @@ class Store:
         cluster_id = str(data.get("id") or "").strip() or new_id("cluster")
         now = time.time()
         provider_ids = [str(item) for item in (data.get("provider_ids") or [])]
+        fallback_provider_ids = [
+            str(item) for item in (data.get("fallback_provider_ids") or [])
+            if str(item) not in provider_ids
+        ]
+        agent_ids = [str(item) for item in (data.get("agent_ids") or [])]
+        tool_allowlist = [str(item) for item in (data.get("tool_allowlist") or [])]
         with self._lock:
             existing = self._conn.execute(
                 "SELECT created_at FROM clusters WHERE id=?", (cluster_id,)
@@ -766,13 +817,17 @@ class Store:
                 self._conn.execute("UPDATE clusters SET is_default=0")
             self._conn.execute(
                 "INSERT OR REPLACE INTO clusters"
-                " (id, name, provider_ids, planner_id, is_default, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?)",
+                " (id, name, provider_ids, fallback_provider_ids, planner_id, agent_ids,"
+                " tool_allowlist, is_default, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     cluster_id,
                     str(data.get("name") or "未命名集群")[:80],
                     json.dumps(provider_ids, ensure_ascii=False),
+                    json.dumps(fallback_provider_ids, ensure_ascii=False),
                     str(data.get("planner_id") or "")[:80],
+                    json.dumps(agent_ids, ensure_ascii=False),
+                    json.dumps(tool_allowlist, ensure_ascii=False),
                     1 if data.get("is_default") else 0,
                     created_at,
                     now,
@@ -807,8 +862,9 @@ class Store:
         with self._lock:
             self._conn.executemany(
                 "INSERT INTO tasks (id, run_id, ord, title, instruction, capability, round, depends_on, status,"
-                " assignee, model_id, model_name, result, error, attempts, steps, tokens, started_at, finished_at, checkpoint)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " assignee, model_id, model_name, result, error, attempts, steps, tokens, started_at, finished_at,"
+                " checkpoint, inputs, outputs, artifacts, completion_criteria, validation_status, validation_details)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
                         t.id,
@@ -833,6 +889,12 @@ class Store:
                         json.dumps(t.checkpoint, ensure_ascii=False)
                         if t.checkpoint
                         else "",
+                        json.dumps(t.inputs, ensure_ascii=False),
+                        json.dumps(t.outputs, ensure_ascii=False),
+                        json.dumps(t.artifacts, ensure_ascii=False),
+                        json.dumps(t.completion_criteria, ensure_ascii=False),
+                        t.validation_status,
+                        json.dumps(t.validation_details, ensure_ascii=False),
                     )
                     for t in tasks
                 ],
@@ -852,7 +914,8 @@ class Store:
                     return False
             self._conn.execute(
                 "UPDATE tasks SET status=?, assignee=?, model_id=?, model_name=?, result=?, error=?,"
-                " attempts=?, steps=?, tokens=?, started_at=?, finished_at=?, checkpoint=? WHERE id=?",
+                " attempts=?, steps=?, tokens=?, started_at=?, finished_at=?, checkpoint=?, inputs=?, outputs=?,"
+                " artifacts=?, completion_criteria=?, validation_status=?, validation_details=? WHERE id=?",
                 (
                     task.status,
                     task.assignee,
@@ -868,6 +931,12 @@ class Store:
                     json.dumps(task.checkpoint, ensure_ascii=False)
                     if task.checkpoint
                     else "",
+                    json.dumps(task.inputs, ensure_ascii=False),
+                    json.dumps(task.outputs, ensure_ascii=False),
+                    json.dumps(task.artifacts, ensure_ascii=False),
+                    json.dumps(task.completion_criteria, ensure_ascii=False),
+                    task.validation_status,
+                    json.dumps(task.validation_details, ensure_ascii=False),
                     task.id,
                 ),
             )
@@ -1365,6 +1434,12 @@ class Store:
     ) -> dict[str, Any]:
         item = dict(row)
         item["depends_on"] = _json_or(item["depends_on"], [], "tasks.depends_on")
+        for name in ("inputs", "outputs", "artifacts", "completion_criteria"):
+            item[name] = _json_or(item.get(name), [], f"tasks.{name}")
+        item["validation_details"] = _json_or(
+            item.get("validation_details"), {}, "tasks.validation_details"
+        )
+        item["validation_status"] = str(item.get("validation_status") or "pending")
         if include_checkpoint:
             item["checkpoint"] = _json_or(item.get("checkpoint"), {}, "tasks.checkpoint") or None
         else:

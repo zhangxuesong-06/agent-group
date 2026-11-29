@@ -44,7 +44,10 @@ class ClusterInput(BaseModel):
     id: str | None = Field(default=None, max_length=80)
     name: str = Field(min_length=1, max_length=80)
     provider_ids: list[str] = Field(default_factory=list, max_length=50)
+    fallback_provider_ids: list[str] = Field(default_factory=list, max_length=50)
     planner_id: str | None = Field(default=None, max_length=80)
+    agent_ids: list[str] = Field(default_factory=list, max_length=20)
+    tool_allowlist: list[str] = Field(default_factory=list, max_length=100)
     is_default: bool = False
 
 
@@ -141,6 +144,9 @@ class PlannedTask(BaseModel):
     instruction: str = Field(max_length=4000)
     capability: str = Field(max_length=40)
     depends_on: list[int] = Field(default_factory=list)
+    inputs: list[str] = Field(default_factory=list, max_length=20)
+    outputs: list[str] = Field(default_factory=list, max_length=20)
+    completion_criteria: list[str] = Field(default_factory=list, max_length=12)
 
 
 class PlanOutput(BaseModel):
@@ -187,6 +193,12 @@ class TaskState:
     capability: str
     round: int = 1
     depends_on: list[str] = field(default_factory=list)
+    inputs: list[str] = field(default_factory=list)
+    outputs: list[str] = field(default_factory=list)
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+    completion_criteria: list[str] = field(default_factory=list)
+    validation_status: str = "pending"
+    validation_details: dict[str, Any] = field(default_factory=dict)
     status: TaskStatus = "pending"
     assignee: str | None = None
     model_id: str | None = None
@@ -212,6 +224,12 @@ class TaskState:
             "instruction": self.instruction,
             "capability": self.capability,
             "depends_on": list(self.depends_on),
+            "inputs": list(self.inputs),
+            "outputs": list(self.outputs),
+            "artifacts": list(self.artifacts),
+            "completion_criteria": list(self.completion_criteria),
+            "validation_status": self.validation_status,
+            "validation_details": dict(self.validation_details),
             "status": self.status,
             "assignee": self.assignee,
             "model_id": self.model_id,

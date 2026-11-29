@@ -1023,7 +1023,7 @@
     </div>
     </div>
     <div class="settings-pane" id="settingsClusters" hidden>
-      <p class="settings-hint">集群是一组模型的组合。不同任务可以在左侧选择不同集群；只有一个可用模型的集群会自动进入单模型模式。</p>
+      <p class="settings-hint">集群保存模型、成员 Agent 和工具范围。主模型优先，备选模型只在主模型失败时接手；只有一个可用模型的集群会自动进入单模型模式。</p>
       <div class="provider-list-head">
         <span id="clusterCount">已保存的集群</span>
         <button class="ghost" id="clusterNew" type="button">＋ 新建集群</button>
@@ -1046,6 +1046,12 @@
           </div>
           <label>选择模型</label>
           <div class="cluster-models" id="clusterModels"></div>
+          <label>备选模型 <span class="p-supplier">主模型失败时参与改派</span></label>
+          <div class="cluster-models" id="clusterFallbackModels"></div>
+          <label>主理人和成员 Agent</label>
+          <div class="cluster-models" id="clusterAgents"></div>
+          <label>允许使用的工具 <span class="p-supplier">留空表示按成员 Agent 的工具集合</span></label>
+          <div class="cluster-models" id="clusterTools"></div>
           <div class="form-actions">
             <button class="primary" id="clusterSave" type="button">保存集群</button>
           </div>
@@ -3821,8 +3827,8 @@ function renderClusterList() {
       return `<div class="cluster-item" data-id="${esc(cluster.id)}">
         <div class="cluster-item-main">
           <b>${esc(cluster.name)}</b>${cluster.is_default ? '<span class="p-active">默认</span>' : ""}
-          <div class="meta">${cluster.enabled_count} 个可用模型 · 规划器 ${esc(modelLabel(cluster.planner_id))}${missing}</div>
-          <div class="meta">${esc(names || "未选择模型")}</div>
+          <div class="meta">${cluster.enabled_count} 个可用模型 · ${Number(cluster.member_count || 0) || "全部"} 个 Agent · ${Number(cluster.tool_count || 0) || "成员默认工具"}${missing}</div>
+          <div class="meta">规划器 ${esc(modelLabel(cluster.planner_id))} · ${esc(names || "未选择模型")}</div>
         </div>
         <div class="provider-actions">
           <button data-act="edit" data-id="${esc(cluster.id)}">编辑</button>
@@ -3858,6 +3864,60 @@ function renderClusterModelChecks(checkedIds) {
     : `<div class="empty">还没有模型</div>`;
 }
 
+function renderClusterAgentChecks(checkedIds) {
+  const checked = new Set(checkedIds);
+  const agents = state.meta?.agents || [];
+  $("clusterAgents").innerHTML = agents.length
+    ? agents
+        .map(
+          (agent) => `<label class="cluster-model-row">
+            <input type="checkbox" data-agent-id="${esc(agent.id)}" ${
+              checked.has(agent.id) ? "checked" : ""
+            } />
+            <span><b>${esc(agent.name)}</b><span class="p-supplier">${esc(agent.id)} · ${
+              (agent.capabilities || []).join(" / ")
+            }</span></span>
+          </label>`
+        )
+        .join("")
+    : `<div class="empty">还没有可用 Agent</div>`;
+}
+
+function renderClusterFallbackChecks(checkedIds) {
+  const checked = new Set(checkedIds);
+  $("clusterFallbackModels").innerHTML = state.providers.length
+    ? state.providers
+        .map(
+          (provider) => `<label class="cluster-model-row">
+            <input type="checkbox" data-fallback-provider-id="${esc(provider.id)}" ${
+              checked.has(provider.id) ? "checked" : ""
+            } />
+            <span><b>${esc(provider.model)}</b><span class="p-supplier">${esc(provider.name)}${
+              provider.enabled === false ? ' <span class="p-off">未启用</span>' : ""
+            }</span></span>
+          </label>`
+        )
+        .join("")
+    : `<div class="empty">还没有模型</div>`;
+}
+
+function renderClusterToolChecks(checkedTools) {
+  const checked = new Set(checkedTools);
+  const tools = state.meta?.tools || [];
+  $("clusterTools").innerHTML = tools.length
+    ? tools
+        .map(
+          (tool) => `<label class="cluster-model-row">
+            <input type="checkbox" data-tool-name="${esc(tool.name)}" ${
+              checked.has(tool.name) ? "checked" : ""
+            } />
+            <span><b>${esc(tool.name)}</b><span class="p-supplier">${esc(tool.description || "")}</span></span>
+          </label>`
+        )
+        .join("")
+    : `<div class="empty">暂无工具清单</div>`;
+}
+
 function updateClusterPlannerOptions(preferred) {
   const checked = [...document.querySelectorAll("#clusterModels input:checked")].map(
     (input) => input.dataset.providerId
@@ -3878,6 +3938,9 @@ function newCluster() {
   renderClusterModelChecks(
     state.providers.filter((provider) => provider.enabled !== false).map((provider) => provider.id)
   );
+  renderClusterFallbackChecks([]);
+  renderClusterAgentChecks((state.meta?.agents || []).map((agent) => agent.id));
+  renderClusterToolChecks([]);
   updateClusterPlannerOptions();
   $("clusterStatus").textContent = "";
   $("clusterListSection").hidden = true;
@@ -3893,6 +3956,13 @@ function editCluster(id) {
   $("clusterName").value = cluster.name;
   $("clusterDefault").checked = !!cluster.is_default;
   renderClusterModelChecks(cluster.provider_ids || []);
+  renderClusterFallbackChecks(cluster.fallback_provider_ids || []);
+  renderClusterAgentChecks(
+    cluster.agent_ids?.length
+      ? cluster.agent_ids
+      : (state.meta?.agents || []).map((agent) => agent.id)
+  );
+  renderClusterToolChecks(cluster.tool_allowlist || []);
   updateClusterPlannerOptions(cluster.planner_id || "");
   $("clusterStatus").textContent = "";
   $("clusterListSection").hidden = true;
@@ -3903,6 +3973,15 @@ async function saveCluster() {
   const name = $("clusterName").value.trim();
   const providerIds = [...document.querySelectorAll("#clusterModels input:checked")].map(
     (input) => input.dataset.providerId
+  );
+  const agentIds = [...document.querySelectorAll("#clusterAgents input:checked")].map(
+    (input) => input.dataset.agentId
+  );
+  const fallbackProviderIds = [
+    ...document.querySelectorAll("#clusterFallbackModels input:checked"),
+  ].map((input) => input.dataset.fallbackProviderId);
+  const toolAllowlist = [...document.querySelectorAll("#clusterTools input:checked")].map(
+    (input) => input.dataset.toolName
   );
   if (!name) {
     $("clusterStatus").textContent = "请填写集群名称";
@@ -3917,6 +3996,9 @@ async function saveCluster() {
   const body = {
     name,
     provider_ids: providerIds,
+    fallback_provider_ids: fallbackProviderIds,
+    agent_ids: agentIds,
+    tool_allowlist: toolAllowlist,
     planner_id: $("clusterPlanner").value || providerIds[0],
     is_default: $("clusterDefault").checked,
   };
