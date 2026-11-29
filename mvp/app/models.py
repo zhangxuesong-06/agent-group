@@ -199,6 +199,7 @@ class TaskState:
     completion_criteria: list[str] = field(default_factory=list)
     validation_status: str = "pending"
     validation_details: dict[str, Any] = field(default_factory=dict)
+    failure_category: str = ""
     status: TaskStatus = "pending"
     assignee: str | None = None
     model_id: str | None = None
@@ -230,6 +231,7 @@ class TaskState:
             "completion_criteria": list(self.completion_criteria),
             "validation_status": self.validation_status,
             "validation_details": dict(self.validation_details),
+            "failure_category": self.failure_category,
             "status": self.status,
             "assignee": self.assignee,
             "model_id": self.model_id,

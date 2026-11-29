@@ -966,6 +966,7 @@ class Orchestrator:
             if task.status in ("pending", "ready", "running"):
                 task.status = "skipped"
                 task.error = "运行已停止"
+                task.failure_category = "cancelled"
                 task.finished_at = now()
                 self.store.update_task(task)
         self.store.update_run(run)
@@ -1081,6 +1082,9 @@ class Orchestrator:
             task.status = "pending"
             task.result = ""
             task.error = ""
+            task.failure_category = ""
+            task.validation_status = "pending"
+            task.validation_details = {}
             task.model_id = None
             task.model_name = None
             task.started_at = None
@@ -1097,7 +1101,11 @@ class Orchestrator:
         await self.bus.publish(
             run.id,
             "run.resumed",
-            {"tasks": len(reset_tasks), "task_id": task_id},
+            {
+                "tasks": len(reset_tasks),
+                "task_id": task_id,
+                "reset_task_ids": [task.id for task in reset_tasks],
+            },
         )
         return True
 
@@ -1548,6 +1556,7 @@ class Orchestrator:
                 continue
             if task.validation_status == "failed":
                 task.status = "failed"
+                task.failure_category = "validation"
                 task.error = task.error or "验收失败"
                 self.store.update_task(task)
                 return f"{task.title}: {task.error}"
@@ -1569,6 +1578,7 @@ class Orchestrator:
                 task.validation_status = "failed"
                 task.validation_details = {"missing_artifacts": missing}
                 task.status = "failed"
+                task.failure_category = "validation"
                 task.error = "验收失败：缺少产物引用 " + ", ".join(missing)
                 self.store.update_task(task)
                 return f"{task.title}: {task.error}"
@@ -1580,6 +1590,20 @@ class Orchestrator:
                 }
                 self.store.update_task(task)
         return None
+
+    @staticmethod
+    def _failure_category(error: Exception) -> str:
+        if isinstance(error, BudgetExceeded):
+            return "budget"
+        if isinstance(error, LLMError):
+            return "model"
+        if isinstance(error, ApprovalDecisionError):
+            return "approval"
+        if isinstance(error, asyncio.CancelledError):
+            return "cancelled"
+        if isinstance(error, (RuntimeError, ValueError)):
+            return "tool"
+        return "unknown"
 
     def _execution_location(self, cluster: dict[str, Any]) -> dict[str, Any]:
         device = cluster.get("device") or {}
@@ -1643,12 +1667,17 @@ class Orchestrator:
             for task in blocked:
                 task.status = "skipped"
                 task.error = "上游任务失败或验收未通过"
+                task.failure_category = "dependency"
                 self.store.update_task(task)
                 blocked_titles.append(task.title)
                 await self.bus.publish(
                     run.id,
                     "task.blocked",
-                    {"error": task.error, "depends_on": task.depends_on},
+                    {
+                        "error": task.error,
+                        "category": task.failure_category,
+                        "depends_on": task.depends_on,
+                    },
                     task.id,
                 )
             ready = [
@@ -1681,10 +1710,16 @@ class Orchestrator:
                 if agent is None:
                     task.status = "failed"
                     task.error = f"没有可用 Agent 能处理能力: {task.capability}"
+                    task.failure_category = "routing"
                     task.finished_at = now()
                     run.error = task.error
                     self.store.update_task(task)
-                    await self.bus.publish(run.id, "task.failed", {"error": task.error}, task.id)
+                    await self.bus.publish(
+                        run.id,
+                        "task.failed",
+                        {"error": task.error, "category": task.failure_category},
+                        task.id,
+                    )
                     break
                 previous_model_id = task.model_id
                 model = self.router.pick(
@@ -1749,6 +1784,7 @@ class Orchestrator:
                     for t in pending:
                         t.status = "skipped"
                         t.error = "依赖失败或调度死锁"
+                        t.failure_category = "dependency"
                         self.store.update_task(t)
                 if blocked_titles and not run.error:
                     run.error = (
@@ -1773,6 +1809,9 @@ class Orchestrator:
                 if task.status not in ("done", "failed"):
                     task.status = "skipped"
                     task.error = run.error or "运行已取消"
+                    task.failure_category = (
+                        "budget" if "预算" in task.error else "cancelled"
+                    )
                     task.finished_at = now()
                     self.store.update_task(task)
 
@@ -1781,6 +1820,9 @@ class Orchestrator:
             if task.status == "pending":
                 task.status = "skipped"
                 task.error = run.error or "上游任务失败或运行已终止"
+                task.failure_category = (
+                    "budget" if "预算" in task.error else "dependency"
+                )
                 self.store.update_task(task)
         if blocked_titles and not run.error:
             run.error = "上游任务失败，无法继续: " + "、".join(blocked_titles)
@@ -1800,6 +1842,8 @@ class Orchestrator:
         )
         task.assignee = None
         task.status = "running"
+        task.error = ""
+        task.failure_category = ""
         task.started_at = now()
         task.attempts += 1
         self.store.update_task(task)
@@ -1834,6 +1878,7 @@ class Orchestrator:
             self._check_stopping(run)
             task.result = response.content.strip() or "（模型未返回内容）"
             task.status = "done"
+            task.failure_category = ""
             task.finished_at = now()
             self.store.update_task(task)
             await self.bus.publish(
@@ -1846,17 +1891,22 @@ class Orchestrator:
                     "result": task.result[:2000],
                     "steps": task.steps,
                     "tokens": task.tokens,
+                    "validation_status": task.validation_status,
                 },
                 task.id,
             )
         except Exception as exc:  # noqa: BLE001 - single call boundary
             task.status = "failed"
             task.error = str(exc) if isinstance(exc, BudgetExceeded) else f"{type(exc).__name__}: {exc}"
+            task.failure_category = self._failure_category(exc)
             task.finished_at = now()
             run.error = task.error
             self.store.update_task(task)
             await self.bus.publish(
-                run.id, "task.failed", {"error": task.error}, task.id
+                run.id,
+                "task.failed",
+                {"error": task.error, "category": task.failure_category},
+                task.id,
             )
 
     async def _execute(self, run: RunState, task: TaskState, agent: AgentSpec) -> None:
@@ -1872,9 +1922,15 @@ class Orchestrator:
         if allowed_ids is not None and not candidates:
             task.status = "failed"
             task.error = "集群内没有可用模型"
+            task.failure_category = "routing"
             task.finished_at = now()
             run.error = task.error
-            await self.bus.publish(run.id, "task.failed", {"error": task.error}, task.id)
+            await self.bus.publish(
+                run.id,
+                "task.failed",
+                {"error": task.error, "category": task.failure_category},
+                task.id,
+            )
             self.store.update_task(task)
             return
         if task.model_id:
@@ -1886,6 +1942,8 @@ class Orchestrator:
             attempts = attempts * 2  # one retry when only one model is enabled
 
         task.status = "running"
+        task.error = ""
+        task.failure_category = ""
         task.started_at = now()
         self.store.update_task(task)
         try:
@@ -1912,6 +1970,7 @@ class Orchestrator:
                             "error": str(last_error)[:500] if last_error else "",
                             "model": task.model_name,
                             "attempt": task.attempts,
+                            "category": self._failure_category(last_error) if last_error else "model",
                         },
                         task.id,
                     )
@@ -1939,6 +1998,7 @@ class Orchestrator:
                     )
                     self._check_stopping(run)
                     task.status = "done"
+                    task.failure_category = ""
                     task.finished_at = now()
                     self.store.update_task(task)
                     await self.bus.publish(
@@ -1951,6 +2011,7 @@ class Orchestrator:
                             "result": task.result[:2000],
                             "steps": task.steps,
                             "tokens": task.tokens,
+                            "validation_status": task.validation_status,
                         },
                         task.id,
                     )
@@ -1964,13 +2025,25 @@ class Orchestrator:
         except BudgetExceeded as exc:
             task.status = "failed"
             task.error = str(exc)
+            task.failure_category = "budget"
             task.finished_at = now()
-            await self.bus.publish(run.id, "task.failed", {"error": str(exc)}, task.id)
+            await self.bus.publish(
+                run.id,
+                "task.failed",
+                {"error": str(exc), "category": task.failure_category},
+                task.id,
+            )
         except Exception as exc:  # noqa: BLE001 - task boundary
             task.status = "failed"
             task.error = f"{type(exc).__name__}: {exc}"
+            task.failure_category = self._failure_category(exc)
             task.finished_at = now()
-            await self.bus.publish(run.id, "task.failed", {"error": task.error}, task.id)
+            await self.bus.publish(
+                run.id,
+                "task.failed",
+                {"error": task.error, "category": task.failure_category},
+                task.id,
+            )
         finally:
             self.store.update_task(task)
 
@@ -2661,6 +2734,7 @@ class Orchestrator:
             elif dep.status in ("failed", "skipped"):
                 parts.append(
                     f"### {dep.title}\n上游状态：{dep.status}。"
+                    f"失败类别：{dep.failure_category or 'unknown'}。"
                     f"原因：{dep.error or '未提供'}"
                 )
         return "\n\n".join(parts)

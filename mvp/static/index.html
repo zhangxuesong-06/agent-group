@@ -1556,6 +1556,28 @@ function statusLabel(status) {
   return { draft: "分支", planning: "规划中", running: "执行中", cancelling: "停止中" }[status] || status;
 }
 
+function taskFailureLabel(category) {
+  return {
+    budget: "预算不足",
+    model: "模型失败",
+    approval: "审批未通过",
+    cancelled: "已取消",
+    tool: "工具失败",
+    routing: "路由失败",
+    dependency: "依赖阻断",
+    validation: "验收失败",
+    unknown: "未知失败",
+  }[category] || category || "";
+}
+
+function taskValidationLabel(status) {
+  return {
+    pending: "待验收",
+    passed: "验收通过",
+    failed: "验收失败",
+  }[status] || status || "";
+}
+
 function formatLocation(location) {
   if (!location?.workspace) return "历史未记录";
   return `${location.device_name || location.device_id || "服务器本机"} · ${location.workspace}`;
@@ -1656,6 +1678,12 @@ function renderTasks() {
     const agent = (state.meta && state.meta.agents) ? state.meta.agents.find((a) => a.id === t.assignee) : null;
     const preview = t.status === "done" ? `<div class="task-result">${esc((t.result || "").slice(0, 160))}</div>` : "";
     const err = t.error ? `<div class="task-error">${esc(t.error)}</div>` : "";
+    const failure = t.failure_category
+      ? `<span>失败：${esc(taskFailureLabel(t.failure_category))}</span>`
+      : "";
+    const validation = t.validation_status && t.validation_status !== "pending"
+      ? `<span>验收：${esc(taskValidationLabel(t.validation_status))}</span>`
+      : "";
     const retry = (t.status === "failed" || t.status === "skipped")
       ? `<button class="task-retry" data-retry-task="${esc(t.id)}" type="button">重试此任务</button>`
       : "";
@@ -1668,6 +1696,7 @@ function renderTasks() {
           ${agent ? `<span>@${esc(agent.name)}</span>` : ""}
           ${t.model_name ? `<span>模型：${esc(t.model_name)}</span>` : ""}
           ${(t.depends_on && t.depends_on.length) ? `<span>依赖 ${t.depends_on.length} 个任务</span>` : `<span>入口任务</span>`}
+          ${failure}${validation}
           ${t.steps ? `<span>${t.steps} 步</span>` : ""}
           ${t.tokens ? `<span>${t.tokens.toLocaleString()} tok</span>` : ""}
         </div>
@@ -2426,7 +2455,9 @@ function logHistoricalEvent(e) {
     "task.started": ["", "TASK"],
     "task.completed": ["", "DONE"],
     "task.failed": ["err", "FAIL"],
+    "task.blocked": ["err", "BLOCK"],
     "task.retried": ["err", "RETRY"],
+    "run.validation_failed": ["err", "VALIDATE"],
     "agent.step": ["", "STEP"],
     "budget.exceeded": ["err", "BUDGET"],
   };
@@ -2516,7 +2547,17 @@ function handleEvent(e) {
       appendLog("run", "RESUME", `继续运行，重置 ${p.tasks || 0} 个任务`);
       refreshRun(); break;
     case "run.planned":
-      state.tasks = (p.tasks || []).map((t) => ({ ...t, status: "pending", result: "", error: "", steps: 0, tokens: 0 }));
+      state.tasks = (p.tasks || []).map((t) => ({
+        ...t,
+        status: "pending",
+        result: "",
+        error: "",
+        failure_category: "",
+        validation_status: "pending",
+        validation_details: {},
+        steps: 0,
+        tokens: 0,
+      }));
       renderTasks(); renderHeader();
       appendLog(
         "run",
@@ -2539,12 +2580,44 @@ function handleEvent(e) {
       appendLog("err", "RETRY", `切换到 ${p.model || "默认模型"}（第 ${p.attempt || 2} 次）：${p.error || ""}`);
       renderTasks(); break;
     case "task.completed":
-      if (task) { task.status = "done"; task.result = p.result || ""; task.steps = p.steps; task.tokens = p.tokens; task.model_name = p.model || task.model_name; }
+      if (task) {
+        task.status = "done";
+        task.result = p.result || "";
+        task.steps = p.steps;
+        task.tokens = p.tokens;
+        task.model_name = p.model || task.model_name;
+        task.failure_category = "";
+        if (p.validation_status) task.validation_status = p.validation_status;
+      }
       appendLog("", "DONE", `${p.title} · ${p.model || "默认"} · ${p.steps} 步 · ${p.tokens} tokens`);
       renderTasks(); renderHeader(); break;
     case "task.failed":
-      if (task) { task.status = "failed"; task.error = p.error || ""; }
-      appendLog("err", "FAIL", `${(task && task.title) || "任务"}：${p.error}`);
+      if (task) {
+        task.status = "failed";
+        task.error = p.error || "";
+        task.failure_category = p.category || task.failure_category || "unknown";
+      }
+      appendLog(
+        "err",
+        "FAIL",
+        `${(task && task.title) || "任务"}${p.category ? ` · ${taskFailureLabel(p.category)}` : ""}：${p.error}`
+      );
+      renderTasks(); break;
+    case "task.blocked":
+      if (task) {
+        task.status = "skipped";
+        task.error = p.error || "上游任务失败或验收未通过";
+        task.failure_category = p.category || "dependency";
+      }
+      appendLog(
+        "err",
+        "BLOCK",
+        `${(task && task.title) || "任务"}：${p.error || "上游任务失败或验收未通过"}`
+      );
+      renderTasks(); break;
+    case "run.validation_failed":
+      if (state.run) state.run.error = p.error || "";
+      appendLog("err", "VALIDATE", p.error || "交付物验收失败");
       renderTasks(); break;
     case "agent.step":
       if (task) { task.steps = Math.max(task.steps || 0, p.step || 0); }
@@ -5053,6 +5126,9 @@ function markResumedLocally(taskId) {
     t.status = "pending";
     t.error = "";
     t.result = "";
+    t.failure_category = "";
+    t.validation_status = "pending";
+    t.validation_details = {};
     t.steps = 0;
     t.tokens = 0;
     t.assignee = null;
