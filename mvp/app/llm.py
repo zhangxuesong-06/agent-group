@@ -880,6 +880,22 @@ class LLMClient:
         if task is None or agent is None:
             return LLMResponse(content="mock", prompt_tokens=10, completion_tokens=2)
 
+        if run is not None and run.cluster.get("cross_device_inventory"):
+            if "list_files" in agent.tools:
+                if observations:
+                    return LLMResponse(content=observations[-1][2])
+                return LLMResponse(tool_calls=[ToolCall(new_id("call"), "list_files", {"path": "."})])
+            if "write_file" in agent.tools:
+                if observations:
+                    return LLMResponse(content=f"清单已写入 {task.outputs[0]}")
+                material = "\n\n".join(
+                    f"## {source.title}\n{source.result[:1200]}"
+                    for source in run.tasks if source.id in task.depends_on
+                )
+                return LLMResponse(tool_calls=[ToolCall(new_id("call"), "write_file", {
+                    "path": task.outputs[0], "content": material,
+                })])
+
         # First step: let agents that have retrieval tools actually call one.
         if step == 0 and "search_knowledge" in agent.tools and task.capability != "code":
             args = {"query": f"{task.title} {task.instruction[:80]}"}

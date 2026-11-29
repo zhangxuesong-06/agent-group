@@ -339,6 +339,11 @@ class Worker:
             except OSError:
                 continue
             for path in children:
+                try:
+                    if not path.resolve().is_relative_to(root):
+                        continue
+                except (OSError, RuntimeError):
+                    continue
                 if path.is_dir():
                     entries.append(
                         {

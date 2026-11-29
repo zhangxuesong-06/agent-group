@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any, AsyncIterator, Awaitable, Callable
 from weakref import WeakValueDictionary
 
@@ -18,7 +19,7 @@ from .agents import AgentRegistry
 from .approvals import ApprovalDecisionError, ApprovalManager
 from .bus import EventBus
 from .config import Settings
-from .devices import REMOTE_MUTATIONS, DeviceHub, RemoteWorkspace
+from .devices import REMOTE_MUTATIONS, DeviceHub, RemoteWorkspace, path_within
 from .llm import LLMClient, LLMError, estimate_request_tokens, estimate_tokens
 from .mcp import MCPManager
 from .models import (
@@ -38,6 +39,10 @@ from .store import Store
 
 
 class BudgetExceeded(RuntimeError):
+    pass
+
+
+class TaskLocationError(RuntimeError):
     pass
 
 
@@ -149,6 +154,7 @@ class Orchestrator:
         budget: Budget | None = None,
         cluster: dict[str, Any] | None = None,
         device: dict[str, Any] | None = None,
+        locations: list[dict[str, Any]] | None = None,
     ) -> str:
         budget = budget or Budget(
             max_steps=self.settings.max_total_steps,
@@ -157,13 +163,28 @@ class Orchestrator:
             deadline_sec=self.settings.deadline_sec,
         )
         cluster_data = dict(cluster or {})
+        if locations:
+            cluster_data["locations"] = [dict(location) for location in locations]
+            cluster_data["location"] = dict(locations[0])
+            if len(locations) > 1:
+                cluster_data["cross_device_inventory"] = True
+                cluster_data["single_model"] = False
         if device:
             cluster_data["device"] = {
                 "id": device.get("id", ""),
                 "name": device.get("name", ""),
                 "workspace": device.get("workspace", ""),
             }
-        cluster_data["location"] = self._execution_location(cluster_data)
+            if locations is None:
+                cluster_data["location"] = self._execution_location(cluster_data)
+                cluster_data["locations"] = [dict(cluster_data["location"])]
+        if not cluster_data.get("location"):
+            cluster_data["location"] = (
+                dict(cluster_data["locations"][0])
+                if cluster_data.get("locations")
+                else self._execution_location(cluster_data)
+            )
+        cluster_data.setdefault("locations", [dict(cluster_data["location"])])
         run = RunState(
             id=new_id("run"),
             goal=goal.strip(),
@@ -489,6 +510,13 @@ class Orchestrator:
                 *(task_lines or ["- 暂无"]),
                 "已有交付摘要：",
                 (run_data.get("result") or "暂无")[:1500],
+                "本次运行可用执行位置：",
+                *[
+                    f"- {location.get('device_name') or location.get('device_id') or '服务器本机'} · "
+                    f"{location.get('workspace')}"
+                    for location in (run_data.get("cluster") or {}).get("locations", [])
+                    if isinstance(location, dict) and location.get("workspace")
+                ],
                 "最近的对话：",
                 *(history_lines or ["- 暂无"]),
                 f"用户最新消息：{content.strip()}",
@@ -633,6 +661,15 @@ class Orchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                         },
+                                        "location": {
+                                            "type": "object",
+                                            "description": "只读任务要使用的已授权执行位置；省略则沿用运行默认位置",
+                                            "properties": {
+                                                "device_id": {"type": "string"},
+                                                "device_name": {"type": "string"},
+                                                "workspace": {"type": "string"},
+                                            },
+                                        },
                                     },
                                     "required": ["title", "instruction"],
                                 },
@@ -690,6 +727,7 @@ class Orchestrator:
                 "inputs": list(item.inputs),
                 "outputs": list(item.outputs),
                 "completion_criteria": list(item.completion_criteria),
+                "location": dict(item.location),
             }
         elif isinstance(item, dict):
             data = item
@@ -702,6 +740,7 @@ class Orchestrator:
                 "inputs": [],
                 "outputs": [],
                 "completion_criteria": [],
+                "location": {},
             }
 
         def strings(name: str, limit: int) -> list[str]:
@@ -727,6 +766,7 @@ class Orchestrator:
             capability = "general"
         instruction = str(data.get("instruction") or "").strip()[:4000]
         title = str(data.get("title") or "").strip()[:120] or instruction[:40]
+        location = Orchestrator._normalize_location(data.get("location"))
         return {
             "title": title,
             "instruction": instruction,
@@ -735,6 +775,22 @@ class Orchestrator:
             "inputs": strings("inputs", 20),
             "outputs": strings("outputs", 20),
             "completion_criteria": strings("completion_criteria", 12),
+            "location": location,
+        }
+
+    @staticmethod
+    def _normalize_location(value: Any) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        workspace = str(value.get("workspace") or "").strip()[:1000]
+        if not workspace:
+            return {}
+        device_id = str(value.get("device_id") or "").strip()[:80] or None
+        device_name = str(value.get("device_name") or "").strip()[:80]
+        return {
+            "device_id": device_id,
+            "device_name": device_name or device_id or "服务器本机",
+            "workspace": workspace,
         }
 
     def _task_states_from_plan(
@@ -766,6 +822,10 @@ class Orchestrator:
                     inputs=normalized["inputs"],
                     outputs=normalized["outputs"],
                     completion_criteria=normalized["completion_criteria"],
+                    location=(
+                        normalized["location"]
+                        or dict(run.cluster.get("location") or run.cluster.get("round_location") or {})
+                    ),
                 )
             )
         return tasks
@@ -1190,6 +1250,7 @@ class Orchestrator:
                         title="直接执行",
                         instruction=run.goal,
                         capability="general",
+                        location=dict(run.cluster.get("location") or {}),
                     )
                 ]
             else:
@@ -1206,6 +1267,7 @@ class Orchestrator:
                             "title": t.title,
                             "capability": t.capability,
                             "depends_on": t.depends_on,
+                            "location": t.location,
                         }
                         for t in run.tasks
                     ],
@@ -1284,7 +1346,9 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     async def _plan(self, run: RunState) -> list[TaskState]:
-        if self.llm.is_mock:
+        if run.cluster.get("cross_device_inventory"):
+            planned = self._inventory_plan(run)
+        elif self.llm.is_mock:
             planned = self._heuristic_plan(run.goal)
         else:
             planned = await self._llm_plan(
@@ -1302,6 +1366,31 @@ class Orchestrator:
         if not tasks:
             raise ValueError("规划器未产出任何任务")
         return tasks
+
+    @staticmethod
+    def _inventory_name(run: RunState) -> str:
+        return f"inventory-{run.id}.md"
+
+    def _inventory_plan(self, run: RunState) -> list[PlannedTask]:
+        planned = [
+            PlannedTask(
+                title=f"目录盘点 {index + 1} · {location['device_name']}",
+                instruction="用 list_files 盘点选定目录。只交接相对路径、类型、大小和截断情况，标明清单覆盖范围。",
+                capability="research",
+                location=location,
+            )
+            for index, location in enumerate(run.cluster["locations"][1:])
+        ]
+        filename = self._inventory_name(run)
+        planned.append(PlannedTask(
+            title="清单汇总",
+            instruction=f"按来源整理上游清单，保留覆盖范围和截断说明。用 write_file 将汇总一次写入 {filename}。",
+            capability="writing",
+            depends_on=list(range(len(planned))),
+            inputs=[source.title for source in planned],
+            outputs=[filename],
+        ))
+        return planned
 
     async def _llm_plan(
         self,
@@ -1599,6 +1688,8 @@ class Orchestrator:
             return "model"
         if isinstance(error, ApprovalDecisionError):
             return "approval"
+        if isinstance(error, TaskLocationError):
+            return "location"
         if isinstance(error, asyncio.CancelledError):
             return "cancelled"
         if isinstance(error, (RuntimeError, ValueError)):
@@ -1614,14 +1705,80 @@ class Orchestrator:
             "workspace": device.get("workspace") if device_id else str(self.settings.workspace_dir),
         }
 
+    def _task_location(self, run: RunState, task: TaskState) -> dict[str, Any]:
+        return dict(task.location or self._run_location(run))
+
+    def _run_location(self, run: RunState) -> dict[str, Any]:
+        return dict(
+            run.cluster.get("location")
+            or run.cluster.get("round_location")
+            or self._execution_location(run.cluster)
+        )
+
+    def _authorized_locations(self, run: RunState) -> list[dict[str, Any]]:
+        raw = (run.cluster or {}).get("locations") or []
+        locations = [
+            self._normalize_location(item)
+            for item in raw
+            if isinstance(item, dict)
+        ]
+        locations = [location for location in locations if location]
+        return locations or [self._run_location(run)]
+
+    def _validate_task_location(self, run: RunState, task: TaskState) -> str | None:
+        if not task.location and not (run.cluster or {}).get("locations"):
+            return None
+        location = self._task_location(run, task)
+        workspace = str(location.get("workspace") or "").strip()
+        device_id = str(location.get("device_id") or "").strip()
+        if not workspace:
+            return "任务没有有效执行工作区"
+
+        authorized = self._authorized_locations(run)
+        matching_run_locations = [
+            item for item in authorized
+            if str(item.get("device_id") or "") == device_id
+            and path_within(workspace, item["workspace"])
+            and (
+                not run.cluster.get("cross_device_inventory")
+                or path_within(item["workspace"], workspace)
+            )
+        ]
+        if not matching_run_locations:
+            return "任务执行位置不在本次运行的授权位置列表中"
+
+        if not device_id:
+            if workspace != str(self.settings.workspace_dir):
+                return "服务器工作区已变更，请在所选工作区创建新任务"
+            return None
+
+        record = self.store.get_device(device_id)
+        if record is None or not record["enabled"]:
+            return "目标设备不存在"
+        if not self.devices.online(device_id):
+            return "目标设备当前离线"
+        roots = record.get("workspaces") or []
+        if not any(path_within(workspace, root) for root in roots):
+            return "任务工作区不在设备当前授权范围内"
+        return None
+
+    def _require_task_location(self, run: RunState, task: TaskState) -> None:
+        error = self._validate_task_location(run, task)
+        if error:
+            raise TaskLocationError(error)
+
     def _remote_for(self, run: RunState) -> RemoteWorkspace | None:
-        device = (run.cluster or {}).get("device") or {}
-        if not device.get("id"):
+        return self._remote_for_location(self._run_location(run))
+
+    def _remote_for_location(
+        self, location: dict[str, Any], *, check_location: Callable[[], None] | None = None,
+    ) -> RemoteWorkspace | None:
+        device_id = location.get("device_id")
+        if not device_id:
             return None
         return RemoteWorkspace(
-            self.devices,
-            str(device["id"]),
-            str(device.get("workspace") or ""),
+            self.devices, str(device_id), str(location.get("workspace") or ""),
+            check_location=check_location,
         )
 
     async def _schedule(self, run: RunState) -> None:
@@ -1701,6 +1858,24 @@ class Orchestrator:
                 self._check_stopping(run)
                 if len(running) >= self.settings.max_concurrency:
                     break
+                location_error = self._validate_task_location(run, task)
+                if location_error:
+                    task.status = "failed"
+                    task.error = location_error
+                    task.failure_category = "location"
+                    task.finished_at = now()
+                    self.store.update_task(task)
+                    await self.bus.publish(
+                        run.id,
+                        "task.failed",
+                        {
+                            "error": task.error,
+                            "category": task.failure_category,
+                            "location": self._task_location(run, task),
+                        },
+                        task.id,
+                    )
+                    continue
                 agent = self.registry.pick(
                     task.capability,
                     load,
@@ -1758,6 +1933,7 @@ class Orchestrator:
                         "capability": task.capability,
                         "agent": agent.id,
                         "model": task.model_name,
+                        "location": self._task_location(run, task),
                     },
                     task.id,
                 )
@@ -2054,6 +2230,19 @@ class Orchestrator:
         agent: AgentSpec,
         provider_id: str | None = None,
     ) -> None:
+        inventory = run.cluster.get("cross_device_inventory")
+        location = self._task_location(run, task)
+        allowed = agent.tools
+        if inventory:
+            self._require_task_location(run, task)
+            writes_output = (
+                task.round == 1 and task.outputs == [self._inventory_name(run)]
+                and location == self._run_location(run)
+            )
+            allowed = [
+                tool for tool in allowed if tool == ("write_file" if writes_output else "list_files")
+            ]
+            agent = replace(agent, tools=allowed)
         upstream = self._upstream_summary(run, task)
         saved = task.checkpoint or {}
         boundary = self._checkpoint_prefix(saved.get("messages"), saved.get("next_step"))
@@ -2091,20 +2280,21 @@ class Orchestrator:
             run.id,
             task.id,
             mcp=self.mcp,
-            remote=self._remote_for(run),
-            location=(
-                run.cluster.get("location") or run.cluster.get("round_location")
-                or self._execution_location(run.cluster)
+            remote=self._remote_for_location(
+                location, check_location=(lambda: self._require_task_location(run, task)) if inventory else None,
             ),
+            location=location,
         )
-        tool_schemas = tool_registry.schemas(agent.tools)
-        if "mcp" in agent.tools and self.mcp is not None:
+        tool_schemas = tool_registry.schemas(allowed)
+        if "mcp" in allowed and self.mcp is not None:
             tool_schemas += self.mcp.schemas()
         max_steps = min(agent.max_steps, self.settings.max_steps_per_task)
         compacted_notified = False
 
         if pending_batch is not None:
             messages, calls = self._restore_pending_batch(saved, start_step)
+            if inventory:
+                self._check_inventory_calls(run, calls, allowed)
             await self._complete_tool_batch(run, task, ctx, messages, observations, calls, pending_batch)
             start_step += 1
             self._save_checkpoint(task, messages, observations, nudged, start_step)
@@ -2173,6 +2363,8 @@ class Orchestrator:
             )
 
             if response.tool_calls:
+                if inventory:
+                    self._check_inventory_calls(run, response.tool_calls, allowed)
                 messages.append(
                     {
                         "role": "assistant",
@@ -2224,6 +2416,8 @@ class Orchestrator:
                 )
                 continue
 
+            if inventory and not task.artifacts:
+                raise ValueError("跨设备任务没有取得目录清单或写入回执")
             task.result = content or "（模型未返回内容）"
             self._clear_checkpoint(task)
             return
@@ -2275,8 +2469,21 @@ class Orchestrator:
                 "已达到单任务步数上限。以下是已收集的工具结果：\n"
                 + ("\n".join(lines) if lines else "没有可用的工具结果。")
             )
+        if inventory and not task.artifacts:
+            raise ValueError("跨设备任务没有取得目录清单或写入回执")
         task.result = content
         self._clear_checkpoint(task)
+
+    def _check_inventory_calls(
+        self, run: RunState, calls: list[ToolCall], allowed: list[str],
+    ) -> None:
+        for call in calls:
+            if call.name not in allowed:
+                raise ValueError(f"跨设备盘点不允许调用 {call.name}")
+            if call.name == "write_file" and (
+                call.arguments.get("path") != self._inventory_name(run) or call.arguments.get("append")
+            ):
+                raise ValueError("汇总只能覆盖本次运行的清单文件")
 
     def _prepare_tool_batch(
         self, run: RunState, task: TaskState, ctx: dict[str, Any],
@@ -2349,6 +2556,8 @@ class Orchestrator:
             receipt: dict[str, Any] = {}
             if entry is None or entry["status"] == "pending":
                 await self.bus.publish(run.id, "tool.called", event, task.id)
+            if run.cluster.get("cross_device_inventory"):
+                self._require_task_location(run, task)
             if entry is not None and entry["status"] == "confirmed":
                 result, receipt = entry["result"], entry["receipt"]
             elif entry is not None and entry.get("guarded"):
@@ -2357,6 +2566,8 @@ class Orchestrator:
                 try:
                     result = await self._invoke_tool(run, task, ctx, call, operation_id, receipt)
                 except Exception as exc:  # noqa: BLE001 - tool errors are data
+                    if run.cluster.get("cross_device_inventory"):
+                        raise
                     result = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
             if entry is not None and entry["status"] != "confirmed":
                 entry.update(status="confirmed", result=result, receipt=receipt)
@@ -2695,6 +2906,14 @@ class Orchestrator:
                 continue
             if dep.status == "done":
                 section = [f"### {dep.title}", dep.result[:1200] or "（无文字结果）"]
+                location = dep.location or run.cluster.get("location") or run.cluster.get("round_location")
+                if location and location.get("workspace"):
+                    section.append(
+                        "执行位置："
+                        + str(location.get("device_name") or location.get("device_id") or "服务器本机")
+                        + " · "
+                        + str(location["workspace"])
+                    )
                 if dep.artifacts:
                     references = []
                     for artifact in dep.artifacts[:12]:

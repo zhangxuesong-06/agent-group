@@ -1426,8 +1426,11 @@
           <select class="device-select" id="deviceSelect" title="任务在哪个设备的工作区执行"></select>
           <select class="device-select" id="workspaceSelect" title="设备授权的工作区" hidden></select>
           <button class="ghost mini" id="workspaceBrowse" type="button" hidden title="浏览设备目录，选择子目录作为工作区">浏览…</button>
+          <button class="ghost mini" id="addInventorySource" type="button" hidden>加入只读盘点</button>
+          <span class="hint-inline" id="inventoryDestination" hidden>当前选择为输出位置</span>
           <span class="hint-inline" id="clusterModeHint"></span>
         </div>
+        <div class="composer-topline" id="inventorySources" hidden></div>
         <div class="composer-actions">
           <button class="ghost mini" id="budgetToggle" type="button">参数</button>
           <span class="hint-inline" id="budgetSummary"></span>
@@ -1468,6 +1471,7 @@ const state = {
   devices: [], deviceId: localStorage.getItem("ai_device_id") || "",
   pendingDeviceCommand: "",
   workspaceMap: {}, browse: null,
+  inventorySources: [],
   network: null, accessQr: null, accessWorkerCommand: "",
   workspace: localStorage.getItem("ai_workspace") || "",
   clusterId: localStorage.getItem("ai_cluster_id") || "",
@@ -1566,6 +1570,7 @@ function taskFailureLabel(category) {
     routing: "路由失败",
     dependency: "依赖阻断",
     validation: "验收失败",
+    location: "位置不可用",
     unknown: "未知失败",
   }[category] || category || "";
 }
@@ -1684,6 +1689,9 @@ function renderTasks() {
     const validation = t.validation_status && t.validation_status !== "pending"
       ? `<span>验收：${esc(taskValidationLabel(t.validation_status))}</span>`
       : "";
+    const location = t.location && t.location.workspace
+      ? `<span>位置：${esc(formatLocation(t.location))}</span>`
+      : "";
     const retry = (t.status === "failed" || t.status === "skipped")
       ? `<button class="task-retry" data-retry-task="${esc(t.id)}" type="button">重试此任务</button>`
       : "";
@@ -1696,6 +1704,7 @@ function renderTasks() {
           ${agent ? `<span>@${esc(agent.name)}</span>` : ""}
           ${t.model_name ? `<span>模型：${esc(t.model_name)}</span>` : ""}
           ${(t.depends_on && t.depends_on.length) ? `<span>依赖 ${t.depends_on.length} 个任务</span>` : `<span>入口任务</span>`}
+          ${location}
           ${failure}${validation}
           ${t.steps ? `<span>${t.steps} 步</span>` : ""}
           ${t.tokens ? `<span>${t.tokens.toLocaleString()} tok</span>` : ""}
@@ -1881,6 +1890,7 @@ function updateComposerMode() {
     ? "继续和对话模型交流，Enter 发送；要新建任务请点左上角"
     : "描述目标，Enter 发送，Shift+Enter 换行…";
   $("submitBtn").textContent = viewing ? "发送" : "发送 →";
+  renderInventorySources();
 }
 
 function updateRunActionButtons() {
@@ -2568,7 +2578,12 @@ function handleEvent(e) {
       );
       break;
     case "task.ready":
-      if (task) { task.status = "ready"; task.assignee = p.agent; task.model_name = p.model || task.model_name; }
+      if (task) {
+        task.status = "ready";
+        task.assignee = p.agent;
+        task.model_name = p.model || task.model_name;
+        if (p.location) task.location = p.location;
+      }
       appendLog("", "TASK", `就绪：${p.title} → ${p.agent} / ${p.model || "默认"}`);
       renderTasks(); break;
     case "task.started":
@@ -3458,6 +3473,18 @@ function selectedDevice() {
   return state.devices.find((device) => device.id === state.deviceId) || null;
 }
 
+function renderInventorySources() {
+  const viewing = !!(state.runId && !$("runView").hidden);
+  const device = selectedDevice();
+  const list = $("inventorySources");
+  $("addInventorySource").hidden = viewing || !device?.online || !state.workspace;
+  list.hidden = $("inventoryDestination").hidden = viewing || !state.inventorySources.length;
+  list.innerHTML = state.inventorySources.map((source, index) =>
+    `<button type="button" class="ghost mini" data-remove-source="${index}"
+      title="移除只读来源">只读 · ${esc(formatLocation(source))} ×</button>`
+  ).join("");
+}
+
 function renderDeviceSelect() {
   const select = $("deviceSelect");
   if (!select) return;
@@ -3489,6 +3516,7 @@ function renderDeviceSelect() {
   if (!device || !roots.length) {
     workspaceSelect.hidden = true;
     workspaceSelect.innerHTML = "";
+    renderInventorySources();
     return;
   }
   if (!state.workspace || !workspaceUnderRoots(state.workspace, roots)) {
@@ -3509,6 +3537,7 @@ function renderDeviceSelect() {
     .join("");
   workspaceSelect.value = state.workspace;
   workspaceSelect.hidden = roots.length <= 1 && !custom;
+  renderInventorySources();
 }
 
 function renderDeviceList() {
@@ -5024,7 +5053,20 @@ async function submit() {
     toast("当前集群没有可用模型，请先到设置里启用模型");
     return;
   }
-  const clusterMode = modelCount <= 1 ? false : state.clusterMode;
+  const destination = {
+    device_id: state.deviceId || null,
+    workspace: state.deviceId ? state.workspace || null : null,
+  };
+  const sources = state.inventorySources;
+  if (sources.some((source) => source.device_id === destination.device_id &&
+      source.workspace === destination.workspace)) {
+    toast("请为盘点清单选择单独的输出位置");
+    return;
+  }
+  const target = sources.length
+    ? { locations: [destination, ...sources.map(({device_id, workspace}) => ({device_id, workspace}))] }
+    : destination;
+  const clusterMode = sources.length > 0 || (modelCount > 1 && state.clusterMode);
   const budget = {
     max_steps: Math.max(1, +$("maxSteps").value || 60),
     max_usd: Math.max(0, +$("maxUsd").value || 0),
@@ -5043,8 +5085,7 @@ async function submit() {
         budget,
         cluster_id: state.clusterId || null,
         cluster_mode: clusterMode,
-        device_id: state.deviceId || null,
-        workspace: state.deviceId ? state.workspace || null : null,
+        ...target,
       }),
     }, isCurrent);
     if (!isCurrent()) {
@@ -5052,6 +5093,7 @@ async function submit() {
       return;
     }
     enterRunView(run_id);
+    state.inventorySources = [];
     state.tasks = []; state.logCount = 0; state.messages = [];
     resetThinking(); setThinkingOpen(true);
     $("log").innerHTML = ""; $("result").innerHTML = ""; $("errorBox").innerHTML = "";
@@ -5507,6 +5549,25 @@ function bindUI() {
     renderDeviceSelect();
   };
   $("workspaceBrowse").onclick = () => openWorkspaceBrowser();
+  $("addInventorySource").onclick = () => {
+    const device = selectedDevice();
+    if (!device?.online || !state.workspace) return;
+    if (state.inventorySources.some((source) => source.device_id === device.id &&
+        source.workspace === state.workspace)) return;
+    if (state.inventorySources.length >= 12) { toast("最多选择 12 个只读来源"); return; }
+    state.inventorySources = [...state.inventorySources, {
+      device_id: device.id, device_name: device.name, workspace: state.workspace,
+    }];
+    renderInventorySources();
+  };
+  $("inventorySources").onclick = (event) => {
+    const button = event.target.closest("[data-remove-source]");
+    if (!button) return;
+    state.inventorySources = state.inventorySources.filter(
+      (_, index) => index !== Number(button.dataset.removeSource)
+    );
+    renderInventorySources();
+  };
   $("workspaceClose").onclick = closeWorkspaceBrowser;
   $("workspaceUse").onclick = useBrowsedWorkspace;
   $("workspaceUp").onclick = () => {

@@ -634,7 +634,9 @@ async def _list_files(args: dict[str, Any], ctx: dict[str, Any]) -> str:
     for path in sorted(root.rglob("*")):
         try:
             rel_root = path.relative_to(root)
-        except ValueError:
+            if not path.resolve().is_relative_to(root):
+                continue
+        except (OSError, RuntimeError, ValueError):
             continue
         if len(rel_root.parts) > depth:
             continue

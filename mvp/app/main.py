@@ -36,7 +36,7 @@ from .approvals import ApprovalDecisionError, ApprovalManager
 from .bus import EventBus
 from .clusters import build_cluster_snapshot, cluster_public
 from .config import settings
-from .devices import DeviceBusy, DeviceHub, hash_worker_token, new_worker_token
+from .devices import DeviceBusy, DeviceHub, hash_worker_token, new_worker_token, path_within
 from .evaluation import EVAL_TESTS, EvaluationRunner
 from .llm import LLMClient
 from .mcp import MCPManager
@@ -799,43 +799,35 @@ async def delete_device(device_id: str) -> dict:
     return {"deleted": True}
 
 
-def _norm_path(path: str) -> str:
-    """Lexically normalize a path for cross-OS containment checks.
+def _resolve_run_location(device_id: str | None, workspace: str | None) -> dict[str, str | None]:
+    if device_id:
+        record = store.get_device(device_id)
+        if record is None or not record["enabled"]:
+            raise HTTPException(status_code=404, detail="设备不存在")
+        if not device_hub.online(record["id"]):
+            raise HTTPException(status_code=409, detail="目标设备当前不在线")
+        selected = (workspace or "").strip()
+        roots = record.get("workspaces") or []
+        if not selected:
+            if not roots:
+                raise HTTPException(status_code=400, detail="设备尚未上报可用工作区")
+            selected = str(roots[0])
+        if not any(path_within(selected, root) for root in roots):
+            raise HTTPException(status_code=400, detail="该工作区不在设备授权列表中")
+        return {
+            "device_id": record["id"],
+            "device_name": record["name"],
+            "workspace": selected,
+        }
 
-    Server and worker may run different operating systems (cloud Linux + Windows
-    PC), so we cannot use pathlib here. The worker still enforces the real path.
-    """
-    raw = str(path or "").strip().replace("\\", "/")
-    drive = ""
-    if re.match(r"^[a-zA-Z]:", raw):
-        drive = raw[:2].lower()
-        raw = raw[2:]
-    absolute = raw.startswith("/")
-    parts: list[str] = []
-    for segment in raw.split("/"):
-        if segment in ("", "."):
-            continue
-        if segment == "..":
-            if parts:
-                parts.pop()
-            continue
-        parts.append(segment)
-    joined = "/".join(parts)
-    if drive:
-        value = f"{drive}/{joined}" if joined else f"{drive}/"
-    elif absolute:
-        value = "/" + joined
-    else:
-        value = joined
-    return value.lower()
-
-
-def _path_within(path: str, root: str) -> bool:
-    if not str(root or "").strip():
-        return False
-    child = _norm_path(path)
-    base = _norm_path(root).rstrip("/")
-    return bool(child) and (child == base or child.startswith(base + "/"))
+    selected = (workspace or "").strip()
+    if selected and selected != str(settings.workspace_dir):
+        raise HTTPException(status_code=409, detail="服务器工作区已变更，请选择当前工作区")
+    return {
+        "device_id": None,
+        "device_name": "服务器本机",
+        "workspace": str(settings.workspace_dir),
+    }
 
 
 def _join_relative(base: str, relative: str) -> str:
@@ -870,10 +862,10 @@ async def browse_device(
         raise HTTPException(status_code=404, detail="设备不存在")
     roots = [str(item) for item in record.get("workspaces") or []]
     base = str(workspace).strip()
-    if roots and not any(_path_within(base, root) for root in roots):
+    if roots and not any(path_within(base, root) for root in roots):
         raise HTTPException(status_code=400, detail="工作区不在该设备的授权范围")
     target = _join_relative(base, path)
-    if not _path_within(target, base):
+    if not path_within(target, base):
         raise HTTPException(status_code=400, detail="路径超出工作区")
     if not device_hub.online(device_id):
         raise HTTPException(status_code=409, detail="设备当前离线，无法浏览目录")
@@ -1246,32 +1238,31 @@ async def create_run(body: CreateRunRequest) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     device = None
-    if body.device_id:
-        record = store.get_device(body.device_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail="设备不存在")
-        if not device_hub.online(record["id"]):
-            raise HTTPException(status_code=409, detail="目标设备当前不在线")
-        workspace = (body.workspace or "").strip()
-        roots = record.get("workspaces") or []
-        if not workspace:
-            if not roots:
-                raise HTTPException(
-                    status_code=400, detail="设备尚未上报可用工作区"
-                )
-            workspace = roots[0]
-        if not any(_path_within(workspace, root) for root in roots):
-            raise HTTPException(
-                status_code=400, detail="该工作区不在设备授权列表中"
-            )
+    locations = None
+    if body.locations:
+        if body.device_id or body.workspace:
+            raise HTTPException(status_code=400, detail="locations 不能与单一设备工作区同时使用")
+        locations = []
+        for item in body.locations:
+            location = _resolve_run_location(item.device_id, item.workspace)
+            if any(
+                previous["device_id"] == location["device_id"]
+                and path_within(location["workspace"], previous["workspace"])
+                and path_within(previous["workspace"], location["workspace"])
+                for previous in locations
+            ):
+                raise HTTPException(status_code=400, detail="输出工作区和只读来源必须分别选择，不能重复")
+            locations.append(location)
+    elif body.device_id:
+        selected = _resolve_run_location(body.device_id, body.workspace)
         device = {
-            "id": record["id"],
-            "name": record["name"],
-            "workspace": workspace,
+            "id": selected["device_id"], "name": selected["device_name"],
+            "workspace": selected["workspace"],
         }
 
     run_id = await orchestrator.start(
-        body.goal, body.budget, cluster=cluster, device=device
+        body.goal, body.budget, cluster=cluster, device=device,
+        **({"locations": locations} if locations is not None else {}),
     )
     return {"run_id": run_id, "status": "planning"}
 
@@ -1401,12 +1392,18 @@ async def rerun(run_id: str) -> dict:
         budget_data["deadline_sec"] = settings.deadline_sec
     cluster = run.get("cluster") or {}
     device = cluster.get("device") or None
-    if device is not None:
+    locations = None
+    if cluster.get("cross_device_inventory"):
+        locations = [
+            _resolve_run_location(item.get("device_id"), item["workspace"])
+            for item in cluster["locations"]
+        ]
+    elif device is not None:
         record = store.get_device(device.get("id", ""))
         if record is None or not device_hub.online(record["id"]):
             raise HTTPException(status_code=409, detail="原设备当前不在线")
         if not any(
-            _path_within(device.get("workspace") or "", root)
+            path_within(device.get("workspace") or "", root)
             for root in (record.get("workspaces") or [])
         ):
             raise HTTPException(status_code=400, detail="原设备工作区已失效")
@@ -1426,7 +1423,8 @@ async def rerun(run_id: str) -> dict:
         except ValueError:
             pass
     new_run_id = await orchestrator.start(
-        run["goal"], Budget(**budget_data), cluster=cluster, device=device
+        run["goal"], Budget(**budget_data), cluster=cluster, device=device,
+        **({"locations": locations} if locations is not None else {}),
     )
     return {"run_id": new_run_id, "status": "planning"}
 

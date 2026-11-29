@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import ntpath
 import os
+import posixpath
 import secrets
 import sys
 from collections.abc import Awaitable, Callable
@@ -51,6 +53,21 @@ OPERATION_CANCEL = "operation_cancel_v1"
 CANCEL_ACK_TIMEOUT = 10.0
 MUTATING_OPS = frozenset(REMOTE_TOOL_OPS[tool] for tool in REMOTE_MUTATIONS)
 OperationState = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+def path_within(path: str, root: str) -> bool:
+    """Check lexical containment for paths exchanged between controller and worker OSes."""
+    path, root = path.strip(), root.strip()
+    windows = bool(ntpath.splitdrive(root)[0])
+    paths = ntpath if windows else posixpath
+    if not paths.isabs(root) or not paths.isabs(path):
+        return False
+    child = paths.normcase(paths.normpath(path))
+    base = paths.normcase(paths.normpath(root))
+    try:
+        return paths.commonpath((child, base)) == base
+    except ValueError:
+        return False
 
 
 def operation_digest(name: str, args: dict[str, Any]) -> str:
@@ -428,10 +445,14 @@ class DeviceHub:
 class RemoteWorkspace:
     """Adapts the local file/command tools to a connected device worker."""
 
-    def __init__(self, hub: DeviceHub, device_id: str, workspace: str) -> None:
+    def __init__(
+        self, hub: DeviceHub, device_id: str, workspace: str,
+        *, check_location: Callable[[], None] | None = None,
+    ) -> None:
         self.hub = hub
         self.device_id = device_id
         self.workspace = workspace
+        self.check_location = check_location
 
     def _payload(self, args: dict[str, Any]) -> dict[str, Any]:
         return {**args, "workspace": self.workspace}
@@ -445,7 +466,10 @@ class RemoteWorkspace:
         }
 
     async def lookup_receipt(self, operation: dict[str, str]) -> Any:
-        return await self.hub.call(self.device_id, "operation.status", {}, operation=operation, timeout=15.0)
+        kwargs = {"on_dispatch": self.check_location} if self.check_location is not None else {}
+        return await self.hub.call(
+            self.device_id, "operation.status", {}, operation=operation, timeout=15.0, **kwargs,
+        )
 
     async def call(
         self, tool: str, args: dict[str, Any], *,
@@ -456,6 +480,12 @@ class RemoteWorkspace:
         op = REMOTE_TOOL_OPS.get(tool)
         if op is None:
             raise ValueError(f"工具 {tool} 不支持远程执行")
+        def dispatch() -> None:
+            if self.check_location is not None:
+                self.check_location()
+            if on_dispatch is not None:
+                on_dispatch()
+
         payload = self._payload(args)
         timeout = 120.0
         if tool == "run_command":
@@ -465,13 +495,15 @@ class RemoteWorkspace:
                 timeout = 150.0
         if operation is None:
             kwargs = {"timeout": timeout}
+            if self.check_location is not None or on_dispatch is not None:
+                kwargs["on_dispatch"] = dispatch
             if on_state is not None:
                 kwargs["on_state"] = on_state
             result = await self.hub.call(self.device_id, op, payload, **kwargs)
         else:
             kwargs = {"timeout": timeout, "operation": operation}
-            if on_dispatch is not None:
-                kwargs["on_dispatch"] = on_dispatch
+            if self.check_location is not None or on_dispatch is not None:
+                kwargs["on_dispatch"] = dispatch
             if on_state is not None:
                 kwargs["on_state"] = on_state
             result = await self.hub.call(self.device_id, op, payload, **kwargs)

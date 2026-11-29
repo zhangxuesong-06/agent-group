@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     completion_criteria TEXT NOT NULL DEFAULT '[]',
     validation_status TEXT NOT NULL DEFAULT 'pending',
     validation_details TEXT NOT NULL DEFAULT '{}',
-    failure_category TEXT NOT NULL DEFAULT ''
+    failure_category TEXT NOT NULL DEFAULT '',
+    location       TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, ord);
 
@@ -329,6 +330,7 @@ class Store:
             ("validation_status", "TEXT NOT NULL DEFAULT 'pending'"),
             ("validation_details", "TEXT NOT NULL DEFAULT '{}'"),
             ("failure_category", "TEXT NOT NULL DEFAULT ''"),
+            ("location", "TEXT NOT NULL DEFAULT '{}'"),
         ):
             if name not in columns:
                 self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {ddl}")
@@ -535,6 +537,7 @@ class Store:
                     validation_status=str(item.get("validation_status") or "pending"),
                     validation_details=dict(item.get("validation_details") or {}),
                     failure_category=str(item.get("failure_category") or ""),
+                    location=dict(item.get("location") or {}),
                     status=item["status"],
                     assignee=item.get("assignee"),
                     model_id=item.get("model_id"),
@@ -867,8 +870,8 @@ class Store:
                 "INSERT INTO tasks (id, run_id, ord, title, instruction, capability, round, depends_on, status,"
                 " assignee, model_id, model_name, result, error, attempts, steps, tokens, started_at, finished_at,"
                 " checkpoint, inputs, outputs, artifacts, completion_criteria, validation_status, validation_details,"
-                " failure_category)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " failure_category, location)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
                         t.id,
@@ -900,6 +903,7 @@ class Store:
                         t.validation_status,
                         json.dumps(t.validation_details, ensure_ascii=False),
                         t.failure_category,
+                        json.dumps(t.location, ensure_ascii=False),
                     )
                     for t in tasks
                 ],
@@ -921,7 +925,7 @@ class Store:
                 "UPDATE tasks SET status=?, assignee=?, model_id=?, model_name=?, result=?, error=?,"
                 " attempts=?, steps=?, tokens=?, started_at=?, finished_at=?, checkpoint=?, inputs=?, outputs=?,"
                 " artifacts=?, completion_criteria=?, validation_status=?, validation_details=?,"
-                " failure_category=? WHERE id=?",
+                " failure_category=?, location=? WHERE id=?",
                 (
                     task.status,
                     task.assignee,
@@ -944,6 +948,7 @@ class Store:
                     task.validation_status,
                     json.dumps(task.validation_details, ensure_ascii=False),
                     task.failure_category,
+                    json.dumps(task.location, ensure_ascii=False),
                     task.id,
                 ),
             )
@@ -1448,6 +1453,7 @@ class Store:
         )
         item["validation_status"] = str(item.get("validation_status") or "pending")
         item["failure_category"] = str(item.get("failure_category") or "")
+        item["location"] = _json_or(item.get("location"), {}, "tasks.location")
         if include_checkpoint:
             item["checkpoint"] = _json_or(item.get("checkpoint"), {}, "tasks.checkpoint") or None
         else:

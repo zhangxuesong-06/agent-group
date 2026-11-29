@@ -51,6 +51,9 @@ function install(win) {
       body = {authenticated: true, session: {id: "desktop-reconnected"}};
     } else if (!desktopAuthenticated) return Response.json({detail: "unauthorized"}, {status: 401});
     else if (url.pathname === "/api/meta") body = {mock: true, agents: [], max_concurrency: 4};
+    else if (url.pathname === "/api/devices") body = {devices: ["A", "B"].map(id => ({
+      id: `worker-${id}`, name: `电脑 ${id}`, online: true, workspaces: [`/work/${id}`],
+    }))};
     else if (method === "POST" && url.pathname === "/api/runs") {
       body = {run_id: "created-A", status: "planning"};
     } else if (method === "POST" && url.pathname.endsWith("/rerun")) {
@@ -314,6 +317,30 @@ async function runTest() {
   await win.loadArtifacts();
   check("运行详情提供验收文件下载链接", doc.querySelector("#artifacts a")?.getAttribute("href") ===
     "/api/runs/phone/artifacts/cluster-check.txt");
+  win.showWelcome();
+  await win.loadDevices();
+  const executionDevice = doc.getElementById("deviceSelect");
+  const chooseDevice = (id) => {
+    executionDevice.value = id;
+    executionDevice.dispatchEvent(new win.Event("change"));
+  };
+  for (const id of ["worker-A", "worker-B"]) {
+    chooseDevice(id);
+    doc.getElementById("addInventorySource").click();
+  }
+  chooseDevice("");
+  check("网页复用设备选择器添加两个只读来源", doc.querySelectorAll("[data-remove-source]").length === 2 &&
+    !doc.getElementById("inventoryDestination").hidden);
+  doc.getElementById("goal").value = "盘点目录";
+  await win.submit();
+  const inventoryRequest = requests.filter(request => request.path === "/api/runs" && request.method === "POST").at(-1);
+  const submitted = JSON.parse(inventoryRequest.options.body);
+  check("跨设备盘点请求保留独立输出位置与两个只读目录", submitted.cluster_mode &&
+    JSON.stringify(submitted.locations) === JSON.stringify([
+      {device_id: null, workspace: null},
+      {device_id: "worker-A", workspace: "/work/A"},
+      {device_id: "worker-B", workspace: "/work/B"},
+    ]));
   report.dataset.finished = "true";
 }
 

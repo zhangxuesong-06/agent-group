@@ -27,6 +27,11 @@ class Budget(BaseModel):
     deadline_sec: int = Field(default=3600, ge=10, le=86_400)
 
 
+class RunLocationInput(BaseModel):
+    device_id: str | None = Field(default=None, max_length=80)
+    workspace: str | None = Field(default=None, max_length=1000)
+
+
 class CreateRunRequest(BaseModel):
     goal: str = Field(min_length=2, max_length=4000)
     budget: Budget | None = None
@@ -34,6 +39,7 @@ class CreateRunRequest(BaseModel):
     cluster_mode: bool = True
     device_id: str | None = Field(default=None, max_length=80)
     workspace: str | None = Field(default=None, max_length=1000)
+    locations: list[RunLocationInput] = Field(default_factory=list, max_length=13)
 
 
 class DeviceInput(BaseModel):
@@ -147,6 +153,7 @@ class PlannedTask(BaseModel):
     inputs: list[str] = Field(default_factory=list, max_length=20)
     outputs: list[str] = Field(default_factory=list, max_length=20)
     completion_criteria: list[str] = Field(default_factory=list, max_length=12)
+    location: dict[str, Any] = Field(default_factory=dict)
 
 
 class PlanOutput(BaseModel):
@@ -200,6 +207,7 @@ class TaskState:
     validation_status: str = "pending"
     validation_details: dict[str, Any] = field(default_factory=dict)
     failure_category: str = ""
+    location: dict[str, Any] = field(default_factory=dict)
     status: TaskStatus = "pending"
     assignee: str | None = None
     model_id: str | None = None
@@ -232,6 +240,7 @@ class TaskState:
             "validation_status": self.validation_status,
             "validation_details": dict(self.validation_details),
             "failure_category": self.failure_category,
+            "location": dict(self.location),
             "status": self.status,
             "assignee": self.assignee,
             "model_id": self.model_id,
